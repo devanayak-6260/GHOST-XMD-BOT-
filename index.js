@@ -33,6 +33,23 @@ function trackSent(sent) {
   return sent;
 }
 
+function extractText(message) {
+  if (!message) return '';
+  const unwrapped =
+    message.ephemeralMessage?.message ||
+    message.viewOnceMessage?.message ||
+    message.viewOnceMessageV2?.message ||
+    message;
+
+  return (
+    unwrapped.conversation ||
+    unwrapped.extendedTextMessage?.text ||
+    unwrapped.imageMessage?.caption ||
+    unwrapped.videoMessage?.caption ||
+    ''
+  );
+}
+
 const cmds = {
   async ping(sock, jid, msg) {
     const started = Date.now();
@@ -175,7 +192,7 @@ const cmds = {
 
 function attachMessageHandler(targetSock) {
   targetSock.ev.on('messages.upsert', ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (type !== 'notify' && type !== 'append') return;
     const seen = [];
 
     for (const m of messages) {
@@ -189,22 +206,23 @@ function attachMessageHandler(targetSock) {
         continue;
       }
 
-      const t =
-        m.message.conversation ||
-        m.message.extendedTextMessage?.text ||
-        m.message.imageMessage?.caption ||
-        m.message.videoMessage?.caption ||
-        '';
-
+      const t = extractText(m.message).trim();
       if (!t.startsWith(P)) continue;
 
       const parts = t.slice(P.length).trim().split(/\s+/);
       const cmdName = (parts.shift() || '').toLowerCase();
-      const c = cmds[cmdName];
-      if (c) c(targetSock, jid, m, parts).catch(e => console.error('Cmd error:', e.message));
+      const handler = cmds[cmdName];
+
+      if (handler) {
+        handler(targetSock, jid, m, parts).catch((e) =>
+          console.error(`Cmd [${cmdName}] error:`, e.message)
+        );
+      }
     }
 
-    if (seen.length) targetSock.readMessages(seen).catch(() => {});
+    if (seen.length) {
+      targetSock.readMessages(seen).catch(() => {});
+    }
   });
 }
 
@@ -216,12 +234,16 @@ async function startPairedSession(targetNum, notifyJid = null, mainSock = null) 
 
   if (pairedSocks.has(cleanNum)) {
     const existing = pairedSocks.get(cleanNum);
-    try { existing.ws?.close(); } catch {}
+    try {
+      existing.end?.(undefined) || existing.ws?.close();
+    } catch {}
     pairedSocks.delete(cleanNum);
   }
 
   const sessionDir = path.join(PAIR_BASE_DIR, cleanNum);
-  if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
+  if (!fs.existsSync(sessionDir)) {
+    fs.mkdirSync(sessionDir, { recursive: true });
+  }
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
   const { version } = await fetchLatestBaileysVersion();
@@ -230,6 +252,7 @@ async function startPairedSession(targetNum, notifyJid = null, mainSock = null) 
     let settled = false;
     let codeRequested = false;
     let reconnectTries = 0;
+    let reconnectTimer = null;
 
     const finishResolve = (val) => {
       if (!settled) {
@@ -282,9 +305,11 @@ async function startPairedSession(targetNum, notifyJid = null, mainSock = null) 
           finishResolve(null);
           if (notifyJid && mainSock) {
             trackSent(
-              await mainSock.sendMessage(notifyJid, {
-                text: `✅ *+${cleanNum}* successfully connected to *${botName}*!`
-              }).catch(() => null)
+              await mainSock
+                .sendMessage(notifyJid, {
+                  text: `✅ *+${cleanNum}* successfully connected to *${botName || 'Bot'}*!`
+                })
+                .catch(() => null)
             );
           }
         }
@@ -297,7 +322,8 @@ async function startPairedSession(targetNum, notifyJid = null, mainSock = null) 
             return;
           }
           if (pSock.authState.creds.registered) {
-            setTimeout(connectChild, Math.min(2000 * ++reconnectTries, 10000));
+            clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(connectChild, Math.min(2000 * ++reconnectTries, 10000));
           } else if (!settled) {
             finishReject(new Error('Connection closed before pairing code was generated.'));
           }
@@ -310,16 +336,18 @@ async function startPairedSession(targetNum, notifyJid = null, mainSock = null) 
 }
 
 async function restorePairedSessions(mainSock) {
-  const dirs = fs.readdirSync(PAIR_BASE_DIR, { withFileTypes: true })
+  const dirs = fs
+    .readdirSync(PAIR_BASE_DIR, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => d.name);
 
   for (const num of dirs) {
     const credsPath = path.join(PAIR_BASE_DIR, num, 'creds.json');
     if (fs.existsSync(credsPath)) {
-      startPairedSession(num, null, mainSock).catch((e) => {
+      await startPairedSession(num, null, mainSock).catch((e) => {
         console.error(`Failed to restore session +${num}:`, e.message);
       });
+      await new Promise((r) => setTimeout(r, 1000));
     }
   }
 }
@@ -332,11 +360,11 @@ function startWebServer() {
 
   app.get('/', (req, res) => {
     res.send(`<!DOCTYPE html>
-<html lang="en">
+<html lang="hi">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Ghost XMD Pairing</title>
+  <title>${botName || 'GHOST XMD BOT'} - Pairing Portal</title>
   <style>
     body {
       font-family: Arial, sans-serif;
@@ -357,7 +385,7 @@ function startWebServer() {
       max-width: 400px;
       box-shadow: 0 10px 25px rgba(0,0,0,0.4);
     }
-    h2 { margin-top: 0; font-size: 22px; }
+    h2 { margin-top: 0; font-size: 20px; }
     p { color: #cbd5e1; font-size: 14px; }
     input {
       width: 100%;
@@ -397,23 +425,15 @@ function startWebServer() {
       color: #4ade80;
       margin: 8px 0;
     }
-    .footer {
-      margin-top: 18px;
-      text-align: center;
-      font-size: 12px;
-      font-weight: bold;
-      color: #94a3b8;
-    }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>Ghost XMD Pairing</h2>
-    <p>Country code ke saath WhatsApp number daalein (bina + ke, jaise 919876543210):</p>
+    <h2>👻 ${botName || 'GHOST XMD BOT'} Pairing</h2>
+    <p>Country code के साथ WhatsApp नंबर डालें (बिना + के, जैसे 919876543210):</p>
     <input id="phone" type="text" placeholder="91XXXXXXXXXX" />
-    <button id="btn" onclick="getCode()">Get Pairing Code</button>
+    <button id="btn" onclick="getCode()">Pairing Code पाएं</button>
     <div id="result" class="result" style="display:none;"></div>
-    <div class="footer">POWERED BY DEVA NAYAK</div>
   </div>
 
   <script>
@@ -424,7 +444,7 @@ function startWebServer() {
       const phone = phoneInput.value.trim();
 
       result.style.display = 'block';
-      result.innerHTML = '⏳ Pairing code generate ho raha hai...';
+      result.innerHTML = '⏳ Pairing code generate हो रहा है... कृपया प्रतीक्षा करें।';
       btn.disabled = true;
 
       try {
@@ -436,17 +456,17 @@ function startWebServer() {
         const data = await res.json();
 
         if (!res.ok) {
-          result.innerHTML = '❌ ' + (data.error || 'Kuch gadbad hui.');
+          result.innerHTML = '❌ ' + (data.error || 'कुछ गड़बड़ हुई।');
         } else if (data.code) {
           result.innerHTML =
             '<div>📱 Number: +' + data.phone + '</div>' +
             '<div class="code">' + data.code + '</div>' +
-            '<div>WhatsApp > <b>Linked Devices</b> > <b>Link with phone number</b> mein code daalein.</div>';
+            '<div>WhatsApp खोलें → <b>Linked Devices</b> → <b>Link with phone number</b> → ऊपर दिया गया code डालें।</div>';
         } else {
-          result.innerHTML = '✅ +' + data.phone + ' pehle se connected hai!';
+          result.innerHTML = '✅ +' + data.phone + ' पहले से connected है!';
         }
       } catch (err) {
-        result.innerHTML = '❌ Error: ' + err.message;
+        result.innerHTML = '❌ Server से संपर्क नहीं हो पाया: ' + err.message;
       } finally {
         btn.disabled = false;
       }
@@ -461,7 +481,7 @@ function startWebServer() {
       const cleanNum = String(req.body?.phone || '').replace(/\D/g, '');
       if (!cleanNum || cleanNum.length < 7) {
         return res.status(400).json({
-          error: 'Country code ke saath sahi number daalein (jaise 91XXXXXXXXXX).'
+          error: 'कृपया country code के साथ सही नंबर डालें (जैसे 91XXXXXXXXXX)।'
         });
       }
 
@@ -480,11 +500,18 @@ function startWebServer() {
 async function start() {
   startWebServer();
 
+  if (!NUM || NUM.length < 7) {
+    console.error('❌ Invalid "number" in ./config.js');
+    return;
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState('./Deva-session');
   const { version } = await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
-    version, logger, auth: state,
+    version,
+    logger,
+    auth: state,
     browser: Browsers.ubuntu('Chrome'),
     printQRInTerminal: false,
     markOnlineOnConnect: false,
@@ -549,8 +576,9 @@ Enter the latest pairing code.
     }
 
     if (connection === 'close') {
-      if (lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut)
+      if (lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut) {
         return console.log('❌ Logged out. Delete "Deva-session" folder and restart.');
+      }
       setTimeout(start, Math.min(2000 * ++tries, 10000));
     }
   });
