@@ -1,0 +1,19 @@
+{
+  "name": "deva-whatsapp-bot",
+  "version": "2.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "fast": "pm2 start index.js --name deva-bot --no-daemon"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "latest",
+    "pino": "latest",
+    "pm2": "latest",
+    "sharp": "latest",
+    "express": "^4.18.2"
+  }
+}
