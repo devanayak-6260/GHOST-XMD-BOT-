@@ -246,6 +246,12 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
   }
 
   const sessionDir = path.join(PAIR_BASE_DIR, cleanNum);
+  if (fs.existsSync(sessionDir)) {
+    const credsFile = path.join(sessionDir, 'creds.json');
+    if (!fs.existsSync(credsFile)) {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    }
+  }
   if (!fs.existsSync(sessionDir)) {
     fs.mkdirSync(sessionDir, { recursive: true });
   }
@@ -264,9 +270,11 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
     const timeout = setTimeout(() => {
       if (!settled) {
         settled = true;
-        reject(new Error('Pairing request timed out. Please try again.'));
+        try { record.sock?.end?.(undefined) || record.sock?.ws?.close(); } catch {}
+        pairedSocks.delete(cleanNum);
+        reject(new Error('Pairing timed out. WhatsApp server did not respond in time.'));
       }
-    }, 25000);
+    }, 30000);
 
     const finishResolve = (val) => {
       if (!settled) {
@@ -280,6 +288,8 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
       if (!settled) {
         settled = true;
         clearTimeout(timeout);
+        try { record.sock?.end?.(undefined) || record.sock?.ws?.close(); } catch {}
+        pairedSocks.delete(cleanNum);
         reject(err);
       }
     };
@@ -289,7 +299,7 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
         version,
         logger,
         auth: state,
-        browser: Browsers.ubuntu('Chrome'),
+        browser: Browsers.macOS('Safari'),
         printQRInTerminal: false,
         markOnlineOnConnect: false,
         syncFullHistory: false,
@@ -306,13 +316,17 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
         if ((qr || connection === 'connecting') && !pSock.authState.creds.registered && !codeRequested) {
           codeRequested = true;
           try {
-            await new Promise((r) => setTimeout(r, 1500));
+            await new Promise((r) => setTimeout(r, 2000));
             const rawCode = await pSock.requestPairingCode(cleanNum);
-            const formattedCode = rawCode.match(/.{1,4}/g)?.join('-') || rawCode;
+            const formattedCode = String(rawCode || '').replace(/[^A-Z0-9]/gi, '').match(/.{1,4}/g)?.join('-') || rawCode;
+            if (!formattedCode) {
+              throw new Error('Empty pairing code returned by WhatsApp.');
+            }
             finishResolve(formattedCode);
           } catch (err) {
             codeRequested = false;
-            finishReject(err);
+            console.error(`[PAIR +${cleanNum}] error:`, err?.message || err);
+            finishReject(new Error(err?.message || 'Failed to request pairing code.'));
           }
         }
 
@@ -349,7 +363,8 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
               Math.min(2000 * ++reconnectTries, 10000)
             );
           } else if (!settled) {
-            finishReject(new Error('Connection closed before pairing code was generated.'));
+            const reasonMsg = lastDisconnect?.error?.message || `Disconnect code: ${statusCode || 'unknown'}`;
+            finishReject(new Error(`Connection closed before pairing code (${reasonMsg}).`));
           }
         }
       });
@@ -406,15 +421,14 @@ function startWebServer() {
   <style>
     :root {
       --bg: #04070f;
-      --card: rgba(13, 20, 36, 0.86);
-      --input-bg: rgba(3, 7, 18, 0.82);
-      --border: rgba(148, 163, 184, 0.15);
-      --border-glow: rgba(16, 185, 129, 0.45);
+      --card: rgba(13, 20, 36, 0.88);
+      --input-bg: rgba(3, 7, 18, 0.84);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-glow: rgba(16, 185, 129, 0.48);
       --text: #f8fafc;
       --muted: #94a3b8;
       --emerald: #10b981;
       --emerald-2: #34d399;
-      --violet: #8b5cf6;
     }
     * { box-sizing: border-box; }
     body {
@@ -431,20 +445,14 @@ function startWebServer() {
       justify-content: center;
       padding: 20px;
     }
-    .wrap {
-      width: 100%;
-      max-width: 460px;
-      position: relative;
-    }
+    .wrap { width: 100%; max-width: 460px; }
     .card {
       background: var(--card);
       backdrop-filter: blur(18px);
       border: 1px solid var(--border);
       border-radius: 24px;
       padding: 30px 26px 24px;
-      box-shadow:
-        0 30px 80px rgba(0, 0, 0, 0.7),
-        inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
     }
     .top-row {
       display: flex;
@@ -520,19 +528,12 @@ function startWebServer() {
       outline: none;
       transition: border-color 0.2s, box-shadow 0.2s;
     }
-    input::placeholder {
-      color: #64748b;
-      font-weight: 400;
-    }
+    input::placeholder { color: #64748b; font-weight: 400; }
     input:focus {
       border-color: var(--border-glow);
       box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.15);
     }
-    .helper {
-      margin-top: 7px;
-      font-size: 11.5px;
-      color: #64748b;
-    }
+    .helper { margin-top: 7px; font-size: 11.5px; color: #64748b; }
     .btn-main {
       width: 100%;
       margin-top: 18px;
@@ -543,22 +544,12 @@ function startWebServer() {
       color: #02180e;
       font-size: 15px;
       font-weight: 800;
-      letter-spacing: 0.01em;
       cursor: pointer;
       box-shadow: 0 10px 25px rgba(16, 185, 129, 0.25);
       transition: transform 0.12s ease, filter 0.2s ease;
     }
-    .btn-main:hover:not(:disabled) {
-      filter: brightness(1.08);
-      transform: translateY(-1px);
-    }
-    .btn-main:active:not(:disabled) {
-      transform: translateY(0) scale(0.99);
-    }
-    .btn-main:disabled {
-      opacity: 0.55;
-      cursor: not-allowed;
-    }
+    .btn-main:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
+    .btn-main:disabled { opacity: 0.55; cursor: not-allowed; }
     .result-panel {
       margin-top: 20px;
       padding: 16px;
@@ -602,15 +593,9 @@ function startWebServer() {
       font-size: 12.5px;
       line-height: 1.7;
     }
-    .err-text { color: #f87171; font-size: 13.5px; font-weight: 600; }
+    .err-text { color: #f87171; font-size: 13.5px; font-weight: 600; word-break: break-word; }
     .ok-text { color: var(--emerald-2); font-size: 13.5px; font-weight: 600; }
-    .loading-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      color: #cbd5e1;
-      font-size: 13.5px;
-    }
+    .loading-row { display: flex; align-items: center; gap: 10px; color: #cbd5e1; font-size: 13.5px; }
     .spinner {
       width: 16px;
       height: 16px;
@@ -689,7 +674,7 @@ function startWebServer() {
 
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30000);
+        const timer = setTimeout(() => controller.abort(), 32000);
 
         const res = await fetch('/api/pair', {
           method: 'POST',
@@ -750,7 +735,8 @@ function startWebServer() {
       const code = await startPairedSession(cleanNum);
       return res.json({ ok: true, phone: cleanNum, code });
     } catch (err) {
-      return res.status(500).json({ error: err.message || 'Pairing failed.' });
+      console.error('[API /pair] failed:', err?.message || err);
+      return res.status(500).json({ error: err?.message || 'Pairing failed.' });
     }
   });
 
@@ -780,7 +766,7 @@ async function startMainBot() {
       version,
       logger,
       auth: state,
-      browser: Browsers.ubuntu('Chrome'),
+      browser: Browsers.macOS('Safari'),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: false,
