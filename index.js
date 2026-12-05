@@ -23,10 +23,6 @@ if (!fs.existsSync(PAIR_BASE_DIR)) {
 const pairedSocks = new Map();
 const botSentIds = new Set();
 const logger = pino({ level: 'silent' });
-
-let mainSock = null;
-let mainStatus = 'Connecting';
-let mainReconnectTimer = null;
 let tries = 0;
 
 function trackSent(sent) {
@@ -35,23 +31,6 @@ function trackSent(sent) {
     setTimeout(() => botSentIds.delete(sent.key.id), 30000);
   }
   return sent;
-}
-
-function extractText(message) {
-  if (!message) return '';
-  const unwrapped =
-    message.ephemeralMessage?.message ||
-    message.viewOnceMessage?.message ||
-    message.viewOnceMessageV2?.message ||
-    message;
-
-  return (
-    unwrapped.conversation ||
-    unwrapped.extendedTextMessage?.text ||
-    unwrapped.imageMessage?.caption ||
-    unwrapped.videoMessage?.caption ||
-    ''
-  );
 }
 
 const cmds = {
@@ -196,7 +175,7 @@ const cmds = {
 
 function attachMessageHandler(targetSock) {
   targetSock.ev.on('messages.upsert', ({ messages, type }) => {
-    if (type !== 'notify' && type !== 'append') return;
+    if (type !== 'notify') return;
     const seen = [];
 
     for (const m of messages) {
@@ -210,27 +189,26 @@ function attachMessageHandler(targetSock) {
         continue;
       }
 
-      const t = extractText(m.message).trim();
+      const t =
+        m.message.conversation ||
+        m.message.extendedTextMessage?.text ||
+        m.message.imageMessage?.caption ||
+        m.message.videoMessage?.caption ||
+        '';
+
       if (!t.startsWith(P)) continue;
 
       const parts = t.slice(P.length).trim().split(/\s+/);
       const cmdName = (parts.shift() || '').toLowerCase();
-      const handler = cmds[cmdName];
-
-      if (handler) {
-        handler(targetSock, jid, m, parts).catch((e) =>
-          console.error(`Cmd [${cmdName}] error:`, e.message)
-        );
-      }
+      const c = cmds[cmdName];
+      if (c) c(targetSock, jid, m, parts).catch(e => console.error('Cmd error:', e.message));
     }
 
-    if (seen.length) {
-      targetSock.readMessages(seen).catch(() => {});
-    }
+    if (seen.length) targetSock.readMessages(seen).catch(() => {});
   });
 }
 
-async function startPairedSession(targetNum, notifyJid = null, hostSock = null) {
+async function startPairedSession(targetNum, notifyJid = null, mainSock = null) {
   const cleanNum = String(targetNum || '').replace(/\D/g, '');
   if (!cleanNum || cleanNum.length < 7) {
     throw new Error('Invalid phone number. Include country code without + (e.g. 91XXXXXXXXXX).');
@@ -238,23 +216,12 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
 
   if (pairedSocks.has(cleanNum)) {
     const existing = pairedSocks.get(cleanNum);
-    try {
-      clearTimeout(existing.reconnectTimer);
-      existing.sock?.end?.(undefined) || existing.sock?.ws?.close();
-    } catch {}
+    try { existing.ws?.close(); } catch {}
     pairedSocks.delete(cleanNum);
   }
 
   const sessionDir = path.join(PAIR_BASE_DIR, cleanNum);
-  if (fs.existsSync(sessionDir)) {
-    const credsFile = path.join(sessionDir, 'creds.json');
-    if (!fs.existsSync(credsFile)) {
-      fs.rmSync(sessionDir, { recursive: true, force: true });
-    }
-  }
-  if (!fs.existsSync(sessionDir)) {
-    fs.mkdirSync(sessionDir, { recursive: true });
-  }
+  if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
   const { version } = await fetchLatestBaileysVersion();
@@ -264,22 +231,9 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
     let codeRequested = false;
     let reconnectTries = 0;
 
-    const record = { sock: null, reconnectTimer: null, status: 'Connecting' };
-    pairedSocks.set(cleanNum, record);
-
-    const timeout = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        try { record.sock?.end?.(undefined) || record.sock?.ws?.close(); } catch {}
-        pairedSocks.delete(cleanNum);
-        reject(new Error('Pairing timed out. WhatsApp server did not respond in time.'));
-      }
-    }, 30000);
-
     const finishResolve = (val) => {
       if (!settled) {
         settled = true;
-        clearTimeout(timeout);
         resolve(val);
       }
     };
@@ -287,9 +241,6 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
     const finishReject = (err) => {
       if (!settled) {
         settled = true;
-        clearTimeout(timeout);
-        try { record.sock?.end?.(undefined) || record.sock?.ws?.close(); } catch {}
-        pairedSocks.delete(cleanNum);
         reject(err);
       }
     };
@@ -299,7 +250,7 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
         version,
         logger,
         auth: state,
-        browser: Browsers.macOS('Safari'),
+        browser: Browsers.ubuntu('Chrome'),
         printQRInTerminal: false,
         markOnlineOnConnect: false,
         syncFullHistory: false,
@@ -308,7 +259,7 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
         getMessage: async () => undefined
       });
 
-      record.sock = pSock;
+      pairedSocks.set(cleanNum, pSock);
       pSock.ev.on('creds.update', saveCreds);
       attachMessageHandler(pSock);
 
@@ -316,55 +267,39 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
         if ((qr || connection === 'connecting') && !pSock.authState.creds.registered && !codeRequested) {
           codeRequested = true;
           try {
-            await new Promise((r) => setTimeout(r, 2000));
+            await new Promise((r) => setTimeout(r, 1500));
             const rawCode = await pSock.requestPairingCode(cleanNum);
-            const formattedCode = String(rawCode || '').replace(/[^A-Z0-9]/gi, '').match(/.{1,4}/g)?.join('-') || rawCode;
-            if (!formattedCode) {
-              throw new Error('Empty pairing code returned by WhatsApp.');
-            }
+            const formattedCode = rawCode.match(/.{1,4}/g)?.join('-') || rawCode;
             finishResolve(formattedCode);
           } catch (err) {
             codeRequested = false;
-            console.error(`[PAIR +${cleanNum}] error:`, err?.message || err);
-            finishReject(new Error(err?.message || 'Failed to request pairing code.'));
+            finishReject(err);
           }
         }
 
         if (connection === 'open') {
           reconnectTries = 0;
-          record.status = 'Online';
           finishResolve(null);
-          if (notifyJid && hostSock) {
+          if (notifyJid && mainSock) {
             trackSent(
-              await hostSock
-                .sendMessage(notifyJid, {
-                  text: `✅ *+${cleanNum}* successfully connected to *${botName || 'Bot'}*!`
-                })
-                .catch(() => null)
+              await mainSock.sendMessage(notifyJid, {
+                text: `✅ *+${cleanNum}* successfully connected to *${botName}*!`
+              }).catch(() => null)
             );
           }
         }
 
         if (connection === 'close') {
-          record.status = 'Reconnecting';
           const statusCode = lastDisconnect?.error?.output?.statusCode;
-
           if (statusCode === DisconnectReason.loggedOut) {
-            clearTimeout(record.reconnectTimer);
             pairedSocks.delete(cleanNum);
             fs.rmSync(sessionDir, { recursive: true, force: true });
             return;
           }
-
           if (pSock.authState.creds.registered) {
-            clearTimeout(record.reconnectTimer);
-            record.reconnectTimer = setTimeout(
-              connectChild,
-              Math.min(2000 * ++reconnectTries, 10000)
-            );
+            setTimeout(connectChild, Math.min(2000 * ++reconnectTries, 10000));
           } else if (!settled) {
-            const reasonMsg = lastDisconnect?.error?.message || `Disconnect code: ${statusCode || 'unknown'}`;
-            finishReject(new Error(`Connection closed before pairing code (${reasonMsg}).`));
+            finishReject(new Error('Connection closed before pairing code was generated.'));
           }
         }
       });
@@ -374,19 +309,17 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
   });
 }
 
-async function restorePairedSessions(hostSock) {
-  const dirs = fs
-    .readdirSync(PAIR_BASE_DIR, { withFileTypes: true })
+async function restorePairedSessions(mainSock) {
+  const dirs = fs.readdirSync(PAIR_BASE_DIR, { withFileTypes: true })
     .filter((d) => d.isDirectory())
     .map((d) => d.name);
 
   for (const num of dirs) {
     const credsPath = path.join(PAIR_BASE_DIR, num, 'creds.json');
     if (fs.existsSync(credsPath)) {
-      await startPairedSession(num, null, hostSock).catch((e) => {
+      startPairedSession(num, null, mainSock).catch((e) => {
         console.error(`Failed to restore session +${num}:`, e.message);
       });
-      await new Promise((r) => setTimeout(r, 1200));
     }
   }
 }
@@ -397,20 +330,6 @@ function startWebServer() {
 
   app.use(express.json());
 
-  app.get('/api/status', (req, res) => {
-    const activeSessions = Array.from(pairedSocks.entries()).map(([phone, rec]) => ({
-      phone,
-      status: rec.status || 'Active'
-    }));
-
-    res.json({
-      botName: botName || 'GHOST XMD BOT',
-      mainStatus,
-      activeCount: activeSessions.length,
-      sessions: activeSessions
-    });
-  });
-
   app.get('/', (req, res) => {
     res.send(`<!DOCTYPE html>
 <html lang="en">
@@ -419,305 +338,119 @@ function startWebServer() {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Ghost XMD Pairing</title>
   <style>
-    :root {
-      --bg: #04070f;
-      --card: rgba(13, 20, 36, 0.88);
-      --input-bg: rgba(3, 7, 18, 0.84);
-      --border: rgba(148, 163, 184, 0.16);
-      --border-glow: rgba(16, 185, 129, 0.48);
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --emerald: #10b981;
-      --emerald-2: #34d399;
-    }
-    * { box-sizing: border-box; }
     body {
-      margin: 0;
-      min-height: 100vh;
-      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      color: var(--text);
-      background:
-        radial-gradient(circle at 18% 12%, rgba(16, 185, 129, 0.18), transparent 42%),
-        radial-gradient(circle at 82% 88%, rgba(139, 92, 246, 0.16), transparent 45%),
-        var(--bg);
+      font-family: Arial, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
       display: flex;
-      align-items: center;
       justify-content: center;
-      padding: 20px;
-    }
-    .wrap { width: 100%; max-width: 460px; }
-    .card {
-      background: var(--card);
-      backdrop-filter: blur(18px);
-      border: 1px solid var(--border);
-      border-radius: 24px;
-      padding: 30px 26px 24px;
-      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-    }
-    .top-row {
-      display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .eyebrow {
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.1em;
-      text-transform: uppercase;
-      color: var(--emerald-2);
-      margin-bottom: 6px;
-    }
-    h1 {
+      min-height: 100vh;
       margin: 0;
-      font-size: 26px;
-      font-weight: 800;
-      letter-spacing: -0.025em;
-      background: linear-gradient(120deg, #ffffff 15%, #6ee7b7 60%, #c4b5fd 100%);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
+      padding: 16px;
     }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      padding: 6px 12px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 700;
-      background: rgba(16, 185, 129, 0.12);
-      color: var(--emerald-2);
-      border: 1px solid rgba(52, 211, 153, 0.28);
-      white-space: nowrap;
+    .card {
+      background: #1e293b;
+      padding: 24px;
+      border-radius: 12px;
+      width: 100%;
+      max-width: 400px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.4);
     }
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--emerald-2);
-      box-shadow: 0 0 12px var(--emerald-2);
-      animation: pulse 2s infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.55; transform: scale(0.85); }
-    }
-    .subtitle {
-      margin: 10px 0 24px;
-      font-size: 13.5px;
-      line-height: 1.6;
-      color: var(--muted);
-    }
-    .label {
-      display: block;
-      font-size: 12.5px;
-      font-weight: 600;
-      color: #e2e8f0;
-      margin-bottom: 8px;
-    }
+    h2 { margin-top: 0; font-size: 22px; }
+    p { color: #cbd5e1; font-size: 14px; }
     input {
       width: 100%;
-      padding: 14px 16px;
-      border-radius: 14px;
-      border: 1px solid var(--border);
-      background: var(--input-bg);
-      color: var(--text);
-      font-size: 16px;
-      font-weight: 600;
-      letter-spacing: 0.6px;
-      outline: none;
-      transition: border-color 0.2s, box-shadow 0.2s;
-    }
-    input::placeholder { color: #64748b; font-weight: 400; }
-    input:focus {
-      border-color: var(--border-glow);
-      box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.15);
-    }
-    .helper { margin-top: 7px; font-size: 11.5px; color: #64748b; }
-    .btn-main {
-      width: 100%;
-      margin-top: 18px;
-      padding: 14px 18px;
-      border: none;
-      border-radius: 14px;
-      background: linear-gradient(135deg, #10b981 0%, #059669 100%);
-      color: #02180e;
-      font-size: 15px;
-      font-weight: 800;
-      cursor: pointer;
-      box-shadow: 0 10px 25px rgba(16, 185, 129, 0.25);
-      transition: transform 0.12s ease, filter 0.2s ease;
-    }
-    .btn-main:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
-    .btn-main:disabled { opacity: 0.55; cursor: not-allowed; }
-    .result-panel {
-      margin-top: 20px;
-      padding: 16px;
-      border-radius: 16px;
-      background: var(--input-bg);
-      border: 1px solid var(--border);
-      display: none;
-    }
-    .code-strip {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
+      box-sizing: border-box;
+      padding: 12px;
       margin: 12px 0;
-      padding: 12px 14px;
-      border-radius: 12px;
-      background: rgba(16, 185, 129, 0.09);
-      border: 1px dashed rgba(52, 211, 153, 0.45);
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #fff;
+      font-size: 16px;
     }
-    .code-num {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 24px;
-      font-weight: 800;
-      letter-spacing: 3px;
-      color: var(--emerald-2);
-    }
-    .btn-copy {
-      padding: 8px 13px;
-      border-radius: 9px;
-      border: 1px solid rgba(148, 163, 184, 0.25);
-      background: rgba(30, 41, 59, 0.9);
-      color: #f8fafc;
-      font-size: 12px;
-      font-weight: 700;
+    button {
+      width: 100%;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      background: #22c55e;
+      color: #052e16;
+      font-weight: bold;
+      font-size: 16px;
       cursor: pointer;
     }
-    .steps {
-      margin: 10px 0 0;
-      padding-left: 18px;
-      color: var(--muted);
-      font-size: 12.5px;
-      line-height: 1.7;
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .result {
+      margin-top: 16px;
+      padding: 14px;
+      border-radius: 8px;
+      background: #0f172a;
+      word-break: break-word;
+      font-size: 14px;
     }
-    .err-text { color: #f87171; font-size: 13.5px; font-weight: 600; word-break: break-word; }
-    .ok-text { color: var(--emerald-2); font-size: 13.5px; font-weight: 600; }
-    .loading-row { display: flex; align-items: center; gap: 10px; color: #cbd5e1; font-size: 13.5px; }
-    .spinner {
-      width: 16px;
-      height: 16px;
-      border: 2px solid rgba(148, 163, 184, 0.25);
-      border-top-color: var(--emerald-2);
-      border-radius: 50%;
-      animation: spin 0.7s linear infinite;
+    .code {
+      font-size: 24px;
+      font-weight: bold;
+      letter-spacing: 3px;
+      color: #4ade80;
+      margin: 8px 0;
     }
-    @keyframes spin { to { transform: rotate(360deg); } }
     .footer {
-      margin-top: 24px;
-      padding-top: 16px;
-      border-top: 1px solid var(--border);
+      margin-top: 18px;
       text-align: center;
       font-size: 12px;
-      font-weight: 800;
-      letter-spacing: 0.06em;
-      color: #cbd5e1;
+      font-weight: bold;
+      color: #94a3b8;
     }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="card">
-      <div class="top-row">
-        <div>
-          <div class="eyebrow">Multi-Device Session Portal</div>
-          <h1>Ghost XMD Pairing</h1>
-        </div>
-        <div class="badge"><span class="dot"></span><span id="statusLabel">Online</span></div>
-      </div>
-
-      <p class="subtitle">
-        Enter your WhatsApp number with country code to generate a pairing code and link it to your bot.
-      </p>
-
-      <label class="label" for="phoneInput">WhatsApp Number</label>
-      <input id="phoneInput" type="tel" inputmode="numeric" placeholder="919876543210" autocomplete="tel" />
-      <div class="helper">Use country code without + (example: 91XXXXXXXXXX).</div>
-
-      <button id="submitBtn" class="btn-main" type="button">Get Pairing Code</button>
-
-      <div id="resultBox" class="result-panel"></div>
-
-      <div class="footer">POWERED BY DEVA NAYAK</div>
-    </div>
+  <div class="card">
+    <h2>Ghost XMD Pairing</h2>
+    <p>Country code ke saath WhatsApp number daalein (bina + ke, jaise 919876543210):</p>
+    <input id="phone" type="text" placeholder="91XXXXXXXXXX" />
+    <button id="btn" onclick="getCode()">Get Pairing Code</button>
+    <div id="result" class="result" style="display:none;"></div>
+    <div class="footer">POWERED BY DEVA NAYAK</div>
   </div>
 
   <script>
-    const phoneInput = document.getElementById('phoneInput');
-    const submitBtn = document.getElementById('submitBtn');
-    const resultBox = document.getElementById('resultBox');
-    const statusLabel = document.getElementById('statusLabel');
+    async function getCode() {
+      const phoneInput = document.getElementById('phone');
+      const btn = document.getElementById('btn');
+      const result = document.getElementById('result');
+      const phone = phoneInput.value.trim();
 
-    async function syncStatus() {
-      try {
-        const res = await fetch('/api/status');
-        if (!res.ok) return;
-        const data = await res.json();
-        statusLabel.textContent = data.mainStatus || 'Online';
-      } catch {}
-    }
-
-    window.copyCode = function(val) {
-      navigator.clipboard?.writeText(val).then(() => {
-        const btn = document.getElementById('copyBtn');
-        if (btn) btn.textContent = 'Copied';
-      }).catch(() => {});
-    };
-
-    async function handlePair() {
-      const rawPhone = phoneInput.value.trim();
-      resultBox.style.display = 'block';
-      resultBox.innerHTML = '<div class="loading-row"><span class="spinner"></span><span>Generating pairing code... please wait.</span></div>';
-      submitBtn.disabled = true;
+      result.style.display = 'block';
+      result.innerHTML = '⏳ Pairing code generate ho raha hai...';
+      btn.disabled = true;
 
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 32000);
-
         const res = await fetch('/api/pair', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone: rawPhone }),
-          signal: controller.signal
+          body: JSON.stringify({ phone })
         });
-        clearTimeout(timer);
-
         const data = await res.json();
 
         if (!res.ok) {
-          resultBox.innerHTML = '<div class="err-text">❌ ' + (data.error || 'Could not generate pairing code.') + '</div>';
+          result.innerHTML = '❌ ' + (data.error || 'Kuch gadbad hui.');
         } else if (data.code) {
-          resultBox.innerHTML =
-            '<div style="font-size:13px;color:#cbd5e1;">Number: <b>+' + data.phone + '</b></div>' +
-            '<div class="code-strip">' +
-              '<span class="code-num">' + data.code + '</span>' +
-              '<button id="copyBtn" class="btn-copy" type="button" onclick="copyCode(\'' + data.code + '\')">Copy</button>' +
-            '</div>' +
-            '<ol class="steps">' +
-              '<li>Open WhatsApp on your phone</li>' +
-              '<li>Tap <b>Linked Devices</b> → <b>Link with phone number</b></li>' +
-              '<li>Enter the pairing code above</li>' +
-            '</ol>';
+          result.innerHTML =
+            '<div>📱 Number: +' + data.phone + '</div>' +
+            '<div class="code">' + data.code + '</div>' +
+            '<div>WhatsApp > <b>Linked Devices</b> > <b>Link with phone number</b> mein code daalein.</div>';
         } else {
-          resultBox.innerHTML = '<div class="ok-text">✅ +' + data.phone + ' is already linked and active.</div>';
+          result.innerHTML = '✅ +' + data.phone + ' pehle se connected hai!';
         }
       } catch (err) {
-        const msg = err.name === 'AbortError' ? 'Request timed out. Please retry.' : err.message;
-        resultBox.innerHTML = '<div class="err-text">❌ ' + msg + '</div>';
+        result.innerHTML = '❌ Error: ' + err.message;
       } finally {
-        submitBtn.disabled = false;
-        syncStatus();
+        btn.disabled = false;
       }
     }
-
-    submitBtn.addEventListener('click', handlePair);
-    phoneInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') handlePair();
-    });
-
-    syncStatus();
   </script>
 </body>
 </html>`);
@@ -728,73 +461,54 @@ function startWebServer() {
       const cleanNum = String(req.body?.phone || '').replace(/\D/g, '');
       if (!cleanNum || cleanNum.length < 7) {
         return res.status(400).json({
-          error: 'Please enter a valid phone number with country code (e.g. 91XXXXXXXXXX).'
+          error: 'Country code ke saath sahi number daalein (jaise 91XXXXXXXXXX).'
         });
       }
 
       const code = await startPairedSession(cleanNum);
       return res.json({ ok: true, phone: cleanNum, code });
     } catch (err) {
-      console.error('[API /pair] failed:', err?.message || err);
-      return res.status(500).json({ error: err?.message || 'Pairing failed.' });
+      return res.status(500).json({ error: err.message });
     }
   });
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`🌐 Ghost XMD Pairing portal running on port ${port}`);
+    console.log(`🌐 Pairing web server running on port ${port}`);
   });
 }
 
-async function startMainBot() {
-  if (!NUM || NUM.length < 7) {
-    mainStatus = 'Config Missing';
-    console.error('❌ Invalid "number" in ./config.js');
-    return;
-  }
+async function start() {
+  startWebServer();
 
-  try {
-    if (mainSock) {
+  const { state, saveCreds } = await useMultiFileAuthState('./Deva-session');
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version, logger, auth: state,
+    browser: Browsers.ubuntu('Chrome'),
+    printQRInTerminal: false,
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    shouldSyncHistoryMessage: () => false,
+    generateHighQualityLinkPreview: false,
+    getMessage: async () => undefined
+  });
+
+  let asked = false;
+  let restoredOnce = false;
+
+  sock.ev.on('creds.update', saveCreds);
+  attachMessageHandler(sock);
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr && !sock.authState.creds.registered && !asked) {
+      asked = true;
       try {
-        mainSock.end?.(undefined) || mainSock.ws?.close();
-      } catch {}
-    }
+        const code = (await sock.requestPairingCode(NUM))
+          .match(/.{1,4}/g)
+          .join('-');
 
-    const { state, saveCreds } = await useMultiFileAuthState('./Deva-session');
-    const { version } = await fetchLatestBaileysVersion();
-
-    const sock = makeWASocket({
-      version,
-      logger,
-      auth: state,
-      browser: Browsers.macOS('Safari'),
-      printQRInTerminal: false,
-      markOnlineOnConnect: false,
-      syncFullHistory: false,
-      shouldSyncHistoryMessage: () => false,
-      generateHighQualityLinkPreview: false,
-      getMessage: async () => undefined
-    });
-
-    mainSock = sock;
-    let asked = false;
-    let restoredOnce = false;
-
-    sock.ev.on('creds.update', saveCreds);
-    attachMessageHandler(sock);
-
-    sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-      if (connection === 'connecting') {
-        mainStatus = 'Connecting';
-      }
-
-      if (qr && !sock.authState.creds.registered && !asked) {
-        asked = true;
-        try {
-          const code = (await sock.requestPairingCode(NUM))
-            .match(/.{1,4}/g)
-            .join('-');
-
-          console.log(`
+        console.log(`
 ╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
        🔐 PAIRING CODE
 ╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯
@@ -807,17 +521,16 @@ Enter the latest pairing code.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `);
-        } catch (e) {
-          asked = false;
-          console.error('Pairing error:', e.message);
-        }
+      } catch (e) {
+        asked = false;
+        console.error('Pairing error:', e.message);
       }
+    }
 
-      if (connection === 'open') {
-        tries = 0;
-        mainStatus = 'Online';
+    if (connection === 'open') {
+      tries = 0;
 
-        console.log(`
+      console.log(`
 ╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
         BOT CONNECTED ✅
 ╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯
@@ -829,38 +542,18 @@ Enter the latest pairing code.
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `);
 
-        if (!restoredOnce) {
-          restoredOnce = true;
-          restorePairedSessions(sock);
-        }
+      if (!restoredOnce) {
+        restoredOnce = true;
+        restorePairedSessions(sock);
       }
+    }
 
-      if (connection === 'close') {
-        mainStatus = 'Reconnecting';
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
-
-        if (statusCode === DisconnectReason.loggedOut) {
-          mainStatus = 'Logged Out';
-          return console.log('❌ Logged out. Delete "Deva-session" folder and restart.');
-        }
-
-        clearTimeout(mainReconnectTimer);
-        mainReconnectTimer = setTimeout(
-          startMainBot,
-          Math.min(2000 * ++tries, 10000)
-        );
-      }
-    });
-  } catch (err) {
-    mainStatus = 'Error';
-    console.error('Start error:', err.message);
-    clearTimeout(mainReconnectTimer);
-    mainReconnectTimer = setTimeout(
-      startMainBot,
-      Math.min(2000 * ++tries, 10000)
-    );
-  }
+    if (connection === 'close') {
+      if (lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut)
+        return console.log('❌ Logged out. Delete "Deva-session" folder and restart.');
+      setTimeout(start, Math.min(2000 * ++tries, 10000));
+    }
+  });
 }
 
-startWebServer();
-startMainBot();
+start();
