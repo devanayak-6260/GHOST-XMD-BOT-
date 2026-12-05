@@ -261,9 +261,17 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
     const record = { sock: null, reconnectTimer: null, status: 'Connecting' };
     pairedSocks.set(cleanNum, record);
 
+    const timeout = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('Pairing request timed out. Please try again.'));
+      }
+    }, 25000);
+
     const finishResolve = (val) => {
       if (!settled) {
         settled = true;
+        clearTimeout(timeout);
         resolve(val);
       }
     };
@@ -271,6 +279,7 @@ async function startPairedSession(targetNum, notifyJid = null, hostSock = null) 
     const finishReject = (err) => {
       if (!settled) {
         settled = true;
+        clearTimeout(timeout);
         reject(err);
       }
     };
@@ -396,15 +405,16 @@ function startWebServer() {
   <title>Ghost XMD Pairing</title>
   <style>
     :root {
-      --bg: #050811;
-      --surface: rgba(15, 23, 42, 0.88);
-      --surface-2: rgba(2, 6, 23, 0.78);
-      --border: rgba(148, 163, 184, 0.16);
+      --bg: #04070f;
+      --card: rgba(13, 20, 36, 0.86);
+      --input-bg: rgba(3, 7, 18, 0.82);
+      --border: rgba(148, 163, 184, 0.15);
+      --border-glow: rgba(16, 185, 129, 0.45);
       --text: #f8fafc;
       --muted: #94a3b8;
       --emerald: #10b981;
-      --emerald-bright: #34d399;
-      --cyan: #38bdf8;
+      --emerald-2: #34d399;
+      --violet: #8b5cf6;
     }
     * { box-sizing: border-box; }
     body {
@@ -413,50 +423,53 @@ function startWebServer() {
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       color: var(--text);
       background:
-        radial-gradient(circle at 12% 18%, rgba(16, 185, 129, 0.16), transparent 42%),
-        radial-gradient(circle at 88% 82%, rgba(56, 189, 248, 0.14), transparent 45%),
+        radial-gradient(circle at 18% 12%, rgba(16, 185, 129, 0.18), transparent 42%),
+        radial-gradient(circle at 82% 88%, rgba(139, 92, 246, 0.16), transparent 45%),
         var(--bg);
       display: flex;
       align-items: center;
       justify-content: center;
       padding: 20px;
     }
-    .card {
+    .wrap {
       width: 100%;
-      max-width: 450px;
-      background: var(--surface);
-      backdrop-filter: blur(16px);
-      border: 1px solid var(--border);
-      border-radius: 22px;
-      padding: 28px;
-      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.65);
+      max-width: 460px;
+      position: relative;
     }
-    .header {
+    .card {
+      background: var(--card);
+      backdrop-filter: blur(18px);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 30px 26px 24px;
+      box-shadow:
+        0 30px 80px rgba(0, 0, 0, 0.7),
+        inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+    .top-row {
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 10px;
     }
-    .brand-tag {
-      display: inline-block;
+    .eyebrow {
       font-size: 11px;
       font-weight: 700;
-      letter-spacing: 0.08em;
+      letter-spacing: 0.1em;
       text-transform: uppercase;
-      color: var(--cyan);
+      color: var(--emerald-2);
       margin-bottom: 6px;
     }
     h1 {
       margin: 0;
-      font-size: 25px;
+      font-size: 26px;
       font-weight: 800;
-      letter-spacing: -0.02em;
-      background: linear-gradient(90deg, #ffffff, #a7f3d0);
+      letter-spacing: -0.025em;
+      background: linear-gradient(120deg, #ffffff 15%, #6ee7b7 60%, #c4b5fd 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
-    .status-pill {
+    .badge {
       display: inline-flex;
       align-items: center;
       gap: 7px;
@@ -464,44 +477,46 @@ function startWebServer() {
       border-radius: 999px;
       font-size: 12px;
       font-weight: 700;
-      background: rgba(16, 185, 129, 0.14);
-      color: var(--emerald-bright);
-      border: 1px solid rgba(52, 211, 153, 0.3);
+      background: rgba(16, 185, 129, 0.12);
+      color: var(--emerald-2);
+      border: 1px solid rgba(52, 211, 153, 0.28);
       white-space: nowrap;
     }
-    .pulse {
+    .dot {
       width: 8px;
       height: 8px;
       border-radius: 50%;
-      background: var(--emerald-bright);
-      box-shadow: 0 0 10px var(--emerald-bright);
+      background: var(--emerald-2);
+      box-shadow: 0 0 12px var(--emerald-2);
+      animation: pulse 2s infinite;
     }
-    .desc {
-      margin: 0 0 22px;
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.55; transform: scale(0.85); }
+    }
+    .subtitle {
+      margin: 10px 0 24px;
       font-size: 13.5px;
-      line-height: 1.55;
+      line-height: 1.6;
       color: var(--muted);
     }
-    .field-label {
+    .label {
       display: block;
       font-size: 12.5px;
       font-weight: 600;
-      color: #cbd5e1;
+      color: #e2e8f0;
       margin-bottom: 8px;
-    }
-    .input-wrap {
-      position: relative;
     }
     input {
       width: 100%;
       padding: 14px 16px;
-      border-radius: 13px;
+      border-radius: 14px;
       border: 1px solid var(--border);
-      background: var(--surface-2);
+      background: var(--input-bg);
       color: var(--text);
       font-size: 16px;
       font-weight: 600;
-      letter-spacing: 0.5px;
+      letter-spacing: 0.6px;
       outline: none;
       transition: border-color 0.2s, box-shadow 0.2s;
     }
@@ -510,184 +525,214 @@ function startWebServer() {
       font-weight: 400;
     }
     input:focus {
-      border-color: var(--emerald);
-      box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.16);
+      border-color: var(--border-glow);
+      box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.15);
     }
-    .hint {
-      margin-top: 6px;
+    .helper {
+      margin-top: 7px;
       font-size: 11.5px;
       color: #64748b;
     }
-    button.btn-pair {
+    .btn-main {
       width: 100%;
-      margin-top: 16px;
+      margin-top: 18px;
       padding: 14px 18px;
       border: none;
-      border-radius: 13px;
-      background: linear-gradient(135deg, #10b981, #059669);
-      color: #03170e;
+      border-radius: 14px;
+      background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+      color: #02180e;
       font-size: 15px;
       font-weight: 800;
+      letter-spacing: 0.01em;
       cursor: pointer;
-      transition: transform 0.12s, filter 0.2s;
+      box-shadow: 0 10px 25px rgba(16, 185, 129, 0.25);
+      transition: transform 0.12s ease, filter 0.2s ease;
     }
-    button.btn-pair:hover { filter: brightness(1.07); }
-    button.btn-pair:active { transform: scale(0.99); }
-    button.btn-pair:disabled { opacity: 0.55; cursor: not-allowed; }
-    .output {
-      margin-top: 18px;
+    .btn-main:hover:not(:disabled) {
+      filter: brightness(1.08);
+      transform: translateY(-1px);
+    }
+    .btn-main:active:not(:disabled) {
+      transform: translateY(0) scale(0.99);
+    }
+    .btn-main:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .result-panel {
+      margin-top: 20px;
       padding: 16px;
-      border-radius: 15px;
-      background: var(--surface-2);
+      border-radius: 16px;
+      background: var(--input-bg);
       border: 1px solid var(--border);
       display: none;
     }
-    .code-box {
+    .code-strip {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
       margin: 12px 0;
       padding: 12px 14px;
       border-radius: 12px;
       background: rgba(16, 185, 129, 0.09);
       border: 1px dashed rgba(52, 211, 153, 0.45);
     }
-    .code-text {
+    .code-num {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 24px;
       font-weight: 800;
       letter-spacing: 3px;
-      color: var(--emerald-bright);
+      color: var(--emerald-2);
     }
     .btn-copy {
-      padding: 8px 12px;
+      padding: 8px 13px;
       border-radius: 9px;
       border: 1px solid rgba(148, 163, 184, 0.25);
-      background: rgba(30, 41, 59, 0.95);
+      background: rgba(30, 41, 59, 0.9);
       color: #f8fafc;
       font-size: 12px;
       font-weight: 700;
       cursor: pointer;
     }
-    .guide {
+    .steps {
       margin: 10px 0 0;
       padding-left: 18px;
       color: var(--muted);
       font-size: 12.5px;
       line-height: 1.7;
     }
-    .error-msg { color: #f87171; font-size: 13.5px; font-weight: 600; }
-    .success-msg { color: var(--emerald-bright); font-size: 13.5px; font-weight: 600; }
-    .credits {
+    .err-text { color: #f87171; font-size: 13.5px; font-weight: 600; }
+    .ok-text { color: var(--emerald-2); font-size: 13.5px; font-weight: 600; }
+    .loading-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: #cbd5e1;
+      font-size: 13.5px;
+    }
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(148, 163, 184, 0.25);
+      border-top-color: var(--emerald-2);
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .footer {
       margin-top: 24px;
       padding-top: 16px;
       border-top: 1px solid var(--border);
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 4px;
       text-align: center;
       font-size: 12px;
-      color: var(--muted);
-    }
-    .credits .main-credit {
-      color: #e2e8f0;
       font-weight: 800;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.06em;
+      color: #cbd5e1;
     }
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="header">
-      <div>
-        <div class="brand-tag">WhatsApp Multi-Device Link</div>
-        <h1>Ghost XMD Pairing</h1>
+  <div class="wrap">
+    <div class="card">
+      <div class="top-row">
+        <div>
+          <div class="eyebrow">Multi-Device Session Portal</div>
+          <h1>Ghost XMD Pairing</h1>
+        </div>
+        <div class="badge"><span class="dot"></span><span id="statusLabel">Online</span></div>
       </div>
-      <div class="status-pill"><span class="pulse"></span><span id="statusText">Online</span></div>
-    </div>
 
-    <p class="desc">
-      Enter your WhatsApp number with country code to generate a pairing code and link your account to the bot.
-    </p>
+      <p class="subtitle">
+        Enter your WhatsApp number with country code to generate a pairing code and link it to your bot.
+      </p>
 
-    <label class="field-label" for="phoneInput">WhatsApp Number</label>
-    <div class="input-wrap">
+      <label class="label" for="phoneInput">WhatsApp Number</label>
       <input id="phoneInput" type="tel" inputmode="numeric" placeholder="919876543210" autocomplete="tel" />
-    </div>
-    <div class="hint">Include country code without + symbol (example: 91 for India).</div>
+      <div class="helper">Use country code without + (example: 91XXXXXXXXXX).</div>
 
-    <button id="pairBtn" class="btn-pair" onclick="generatePairing()">Generate Pairing Code</button>
+      <button id="submitBtn" class="btn-main" type="button">Get Pairing Code</button>
 
-    <div id="outputBox" class="output"></div>
+      <div id="resultBox" class="result-panel"></div>
 
-    <div class="credits">
-      <div class="main-credit">POWERED BY DEVA NAYAK</div>
+      <div class="footer">POWERED BY DEVA NAYAK</div>
     </div>
   </div>
 
   <script>
-    async function loadStatus() {
+    const phoneInput = document.getElementById('phoneInput');
+    const submitBtn = document.getElementById('submitBtn');
+    const resultBox = document.getElementById('resultBox');
+    const statusLabel = document.getElementById('statusLabel');
+
+    async function syncStatus() {
       try {
         const res = await fetch('/api/status');
         if (!res.ok) return;
         const data = await res.json();
-        document.getElementById('statusText').textContent = data.mainStatus || 'Online';
+        statusLabel.textContent = data.mainStatus || 'Online';
       } catch {}
     }
 
-    function copyPairingCode(code) {
-      navigator.clipboard?.writeText(code).then(() => {
+    window.copyCode = function(val) {
+      navigator.clipboard?.writeText(val).then(() => {
         const btn = document.getElementById('copyBtn');
         if (btn) btn.textContent = 'Copied';
       }).catch(() => {});
-    }
+    };
 
-    async function generatePairing() {
-      const input = document.getElementById('phoneInput');
-      const btn = document.getElementById('pairBtn');
-      const box = document.getElementById('outputBox');
-      const phone = input.value.trim();
-
-      box.style.display = 'block';
-      box.innerHTML = '<div style="color:#cbd5e1;font-size:13.5px;">Generating pairing code... please wait.</div>';
-      btn.disabled = true;
+    async function handlePair() {
+      const rawPhone = phoneInput.value.trim();
+      resultBox.style.display = 'block';
+      resultBox.innerHTML = '<div class="loading-row"><span class="spinner"></span><span>Generating pairing code... please wait.</span></div>';
+      submitBtn.disabled = true;
 
       try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30000);
+
         const res = await fetch('/api/pair', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone })
+          body: JSON.stringify({ phone: rawPhone }),
+          signal: controller.signal
         });
+        clearTimeout(timer);
+
         const data = await res.json();
 
         if (!res.ok) {
-          box.innerHTML = '<div class="error-msg">❌ ' + (data.error || 'Failed to generate pairing code.') + '</div>';
+          resultBox.innerHTML = '<div class="err-text">❌ ' + (data.error || 'Could not generate pairing code.') + '</div>';
         } else if (data.code) {
-          box.innerHTML =
+          resultBox.innerHTML =
             '<div style="font-size:13px;color:#cbd5e1;">Number: <b>+' + data.phone + '</b></div>' +
-            '<div class="code-box">' +
-              '<span class="code-text">' + data.code + '</span>' +
-              '<button id="copyBtn" class="btn-copy" onclick="copyPairingCode(\'' + data.code + '\')">Copy</button>' +
+            '<div class="code-strip">' +
+              '<span class="code-num">' + data.code + '</span>' +
+              '<button id="copyBtn" class="btn-copy" type="button" onclick="copyCode(\'' + data.code + '\')">Copy</button>' +
             '</div>' +
-            '<ol class="guide">' +
+            '<ol class="steps">' +
               '<li>Open WhatsApp on your phone</li>' +
               '<li>Tap <b>Linked Devices</b> → <b>Link with phone number</b></li>' +
-              '<li>Enter the code shown above</li>' +
+              '<li>Enter the pairing code above</li>' +
             '</ol>';
         } else {
-          box.innerHTML = '<div class="success-msg">✅ +' + data.phone + ' is already linked and active.</div>';
+          resultBox.innerHTML = '<div class="ok-text">✅ +' + data.phone + ' is already linked and active.</div>';
         }
       } catch (err) {
-        box.innerHTML = '<div class="error-msg">❌ Network error: ' + err.message + '</div>';
+        const msg = err.name === 'AbortError' ? 'Request timed out. Please retry.' : err.message;
+        resultBox.innerHTML = '<div class="err-text">❌ ' + msg + '</div>';
       } finally {
-        btn.disabled = false;
-        loadStatus();
+        submitBtn.disabled = false;
+        syncStatus();
       }
     }
 
-    loadStatus();
+    submitBtn.addEventListener('click', handlePair);
+    phoneInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') handlePair();
+    });
+
+    syncStatus();
   </script>
 </body>
 </html>`);
@@ -698,14 +743,14 @@ function startWebServer() {
       const cleanNum = String(req.body?.phone || '').replace(/\D/g, '');
       if (!cleanNum || cleanNum.length < 7) {
         return res.status(400).json({
-          error: 'Please enter a valid number with country code (e.g. 91XXXXXXXXXX).'
+          error: 'Please enter a valid phone number with country code (e.g. 91XXXXXXXXXX).'
         });
       }
 
       const code = await startPairedSession(cleanNum);
       return res.json({ ok: true, phone: cleanNum, code });
     } catch (err) {
-      return res.status(500).json({ error: err.message });
+      return res.status(500).json({ error: err.message || 'Pairing failed.' });
     }
   });
 
