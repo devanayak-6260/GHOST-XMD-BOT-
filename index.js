@@ -1,4 +1,3 @@
-
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -6,1043 +5,583 @@ const {
   fetchLatestBaileysVersion,
   Browsers
 } = require('@whiskeysockets/baileys');
-
 const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
+const { number, botName, prefix: P, autoStatusSeen } = require('./config');
 
-const {
-  number,
-  botName,
-  prefix: configuredPrefix,
-  autoStatusSeen
-} = require('./config');
-
-const P = configuredPrefix || '.';
 const NUM = String(number || '').replace(/\D/g, '');
-const BOT_NAME = botName || 'GHOST XMD BOT';
+const T0 = Date.now();
+global.botStartTime = T0;
 
-global.botStartTime = Date.now();
+const PAIR_BASE_DIR = path.join(__dirname, 'pair-sessions');
+if (!fs.existsSync(PAIR_BASE_DIR)) {
+  fs.mkdirSync(PAIR_BASE_DIR, { recursive: true });
+}
 
-const DATA_DIR = process.env.DATA_DIR ||
-  path.join(__dirname, 'sessions');
-
-const MAIN_SESSION_DIR = path.join(DATA_DIR, 'Deva-session');
-const PAIR_BASE_DIR = path.join(DATA_DIR, 'pair-sessions');
-
-fs.mkdirSync(MAIN_SESSION_DIR, { recursive: true });
-fs.mkdirSync(PAIR_BASE_DIR, { recursive: true });
-
+const pairedSocks = new Map();
+const botSentIds = new Set();
 const logger = pino({ level: 'silent' });
+let tries = 0;
 
-const sessions = new Map();
-
-let mainManager = null;
-let serverStarted = false;
-let restoring = false;
-let mainReconnectCount = 0;
-
-const PORT = process.env.PORT || 3000;
-
-// ----------------------------------
-// UTILITIES
-// ----------------------------------
-
-const sleep = (ms) =>
-  new Promise(resolve => setTimeout(resolve, ms));
-
-function getNumber(value) {
-  return String(value || '').replace(/\D/g, '');
+function trackSent(sent) {
+  if (sent?.key?.id) {
+    botSentIds.add(sent.key.id);
+    setTimeout(() => botSentIds.delete(sent.key.id), 30000);
+  }
+  return sent;
 }
 
 function extractText(message) {
   if (!message) return '';
-
-  let msg = message;
-
-  for (let i = 0; i < 5; i++) {
-    if (msg.ephemeralMessage?.message) {
-      msg = msg.ephemeralMessage.message;
-    } else if (msg.viewOnceMessage?.message) {
-      msg = msg.viewOnceMessage.message;
-    } else if (msg.viewOnceMessageV2?.message) {
-      msg = msg.viewOnceMessageV2.message;
-    } else if (msg.documentWithCaptionMessage?.message) {
-      msg = msg.documentWithCaptionMessage.message;
-    } else {
-      break;
-    }
-  }
+  const unwrapped =
+    message.ephemeralMessage?.message ||
+    message.viewOnceMessage?.message ||
+    message.viewOnceMessageV2?.message ||
+    message;
 
   return (
-    msg.conversation ||
-    msg.extendedTextMessage?.text ||
-    msg.imageMessage?.caption ||
-    msg.videoMessage?.caption ||
-    msg.documentMessage?.caption ||
+    unwrapped.conversation ||
+    unwrapped.extendedTextMessage?.text ||
+    unwrapped.imageMessage?.caption ||
+    unwrapped.videoMessage?.caption ||
     ''
   );
 }
 
-function formatUptime() {
-  const total = Math.floor(
-    (Date.now() - global.botStartTime) / 1000
-  );
-
-  const days = Math.floor(total / 86400);
-  const hours = Math.floor((total % 86400) / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-
-  return [
-    days ? `${days} days` : '',
-    hours ? `${hours} hours` : '',
-    minutes ? `${minutes} minutes` : '',
-    `${seconds} seconds`
-  ].filter(Boolean).join(' ');
-}
-
-function sendText(sock, jid, text, msg) {
-  return sock.sendMessage(
-    jid,
-    { text },
-    msg ? { quoted: msg } : {}
-  );
-}
-
-// ----------------------------------
-// COMMANDS
-// ----------------------------------
-
 const cmds = {
-
   async ping(sock, jid, msg) {
-    const start = Date.now();
+    const started = Date.now();
 
-    const sent = await sendText(
-      sock,
-      jid,
-      '🏓 Checking...',
-      msg
+    const sent = trackSent(
+      await sock.sendMessage(
+        jid,
+        { text: '🏓 _Checking..._' },
+        { quoted: msg }
+      )
     );
 
-    const ms = Date.now() - start;
+    const ms = Date.now() - started;
 
-    await sock.sendMessage(jid, {
-      text:
-        `🏓 *PONG!*\n\n` +
-        `⚡ Bot: ${BOT_NAME}\n` +
-        `⏱️ Speed: ${ms} ms`,
-      edit: sent.key
-    });
+    const text = `🏓 Pong!
+⏱️ *_${botName || 'GHOST XMD BOT'} Sᴘᴇᴇᴅ: ${ms} Mꜱ_*`;
+
+    trackSent(
+      await sock.sendMessage(jid, {
+        text,
+        edit: sent.key
+      })
+    );
   },
 
   async alive(sock, jid, msg) {
-    await sendText(
-      sock,
-      jid,
-      `╭━━〔 👻 ${BOT_NAME} 〕━━╮\n` +
-      `┃\n` +
-      `┃ 🟢 Status: ONLINE\n` +
-      `┃ ⏱️ Uptime: ${formatUptime()}\n` +
-      `┃ 📱 Platform: WhatsApp\n` +
-      `┃\n` +
-      `╰━━━━━━━━━━━━━━━━━━╯`,
-      msg
+    const totalSeconds = Math.floor(
+      (Date.now() - global.botStartTime) / 1000
     );
-  },
 
-  async menu(sock, jid, msg) {
-    const user = msg.pushName || 'User';
+    const days = Math.floor(totalSeconds / 86400);
+    const hours = Math.floor((totalSeconds % 86400) / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
 
-    const text = `
-╭━━━━━━━━━━━━━━━━━━━━╮
-       👻 *${BOT_NAME}*
-╰━━━━━━━━━━━━━━━━━━━━╯
+    const uptime = [
+      days ? `${days} day${days !== 1 ? "s" : ""}` : "",
+      hours ? `${hours} hour${hours !== 1 ? "s" : ""}` : "",
+      minutes ? `${minutes} minute${minutes !== 1 ? "s" : ""}` : "",
+      `${seconds} seconds`
+    ].filter(Boolean).join(" ");
 
-🖥️ *RYZEN 9 ENGINE*
-
-╭━━〔 SYSTEM INFO 〕━━╮
-┃ 👑 Owner : DEVA NAYAK
-┃ 👤 User : ${user}
-┃ 💻 Platform : Node.js
-┃ 🔑 Prefix : ${P}
-┃ 🟢 Status : Online
-╰━━━━━━━━━━━━━━━━━━╯
-
-╭━━〔 GENERAL MENU 〕━━╮
-┃
-┃ ➤ ${P}menu
-┃ ➤ ${P}ping
-┃ ➤ ${P}alive
-┃ ➤ ${P}pair 91XXXXXXXXXX
-┃
-╰━━━━━━━━━━━━━━━━━━╯
-
-💻 *CODED BY DEVA* ❤️
-`;
-
-    await sendText(sock, jid, text, msg);
+    trackSent(
+      await sock.sendMessage(
+        jid,
+        { text: `I'm here and ready 🚀\nUptime : ${uptime}` },
+        { quoted: msg }
+      )
+    );
   },
 
   async pair(sock, jid, msg, args) {
-    const targetNum = getNumber(args.join(' '));
+    const rawInput = args.join(' ').trim();
+    const targetNum = rawInput.replace(/\D/g, '');
 
-    if (targetNum.length < 7 || targetNum.length > 15) {
-      return sendText(
-        sock,
-        jid,
-        `⚠️ Country code के साथ नंबर भेजें।\n\n` +
-        `Example: ${P}pair 919876543210`,
-        msg
+    if (!targetNum || targetNum.length < 7) {
+      return trackSent(
+        await sock.sendMessage(
+          jid,
+          {
+            text: `╭━━〔 ⚠️ *PAIRING ALERT* 〕━━╮
+┃ कृपया *ᴄᴏᴜɴᴛʀʏ ᴄᴏᴅᴇ* के साथ
+┃ नंबर भेजें।
+┣━━━━━━━━━━━━━━━━━━━━┫
+┃ 📌 *उदाहरण:*
+┃ • *${P}pair 91XXXXXXXXXX*
+╰──────────────────╯`
+          },
+          { quoted: msg }
+        )
       );
     }
 
-    await sendText(
-      sock,
-      jid,
-      `🔐 +${targetNum} के लिए Pairing Code Generate हो रहा है...`,
-      msg
+    const waitMsg = trackSent(
+      await sock.sendMessage(
+        jid,
+        {
+          text: `🔐 *+${targetNum}* 𝙠𝙚 𝙡𝙞𝙮𝙚 𝙥𝙖𝙞𝙧𝙞𝙣𝙜 𝙘𝙤𝙙𝙚 𝙜𝙚𝙣𝙚𝙧𝙖𝙩𝙚 𝙝𝙤 𝙧𝙖𝙝𝙖 𝙝𝙖𝙞...`
+        },
+        { quoted: msg }
+      )
     );
 
     try {
-      const code = await startPairingSession(targetNum);
+      const code = await startPairedSession(targetNum, jid, sock);
 
-      if (code) {
-        await sendText(
-          sock,
-          jid,
-          `╭━━〔 🔐 PAIRING CODE 〕━━╮\n` +
-          `┃ 📱 Number: +${targetNum}\n` +
-          `┃ 🔑 Code: *${code}*\n` +
-          `┣━━━━━━━━━━━━━━━━━━┫\n` +
-          `┃ WhatsApp खोलें\n` +
-          `┃ Linked Devices पर जाएँ\n` +
-          `┃ Link with phone number चुनें\n` +
-          `┃ Code Enter करें\n` +
-          `╰━━━━━━━━━━━━━━━━━━╯`,
-          msg
-        );
-      } else {
-        await sendText(
-          sock,
-          jid,
-          `✅ +${targetNum} पहले से Connected है।`,
-          msg
-        );
-      }
+      const replyText = code
+        ? `╭━━〔 🔐 *PAIRING CODE* 〕━━╮
+┃ 📱 *Number* : +${targetNum}
+┃ 🔑 *Code*   : *${code}*
+┣━━━━━━━━━━━━━━━━━━━━┫
+┃ ⚡ *How to Link:*
+┃ • WhatsApp > *Linked Devices*
+┃ • Tap *Link with phone number*
+┃ • Enter *${code}*
+╰────────────────────╯`
+        : `✅ *+${targetNum}* pehle se linked hai aur abhi connected hai!`;
+
+      trackSent(
+        await sock.sendMessage(jid, {
+          text: replyText,
+          edit: waitMsg.key
+        })
+      );
     } catch (err) {
-      await sendText(
-        sock,
-        jid,
-        `❌ Pairing Error: ${err.message}`,
-        msg
+      trackSent(
+        await sock.sendMessage(jid, {
+          text: `❌ Pairing code generate nahi ho paya: ${err.message}`,
+          edit: waitMsg.key
+        })
       );
     }
+  },
+
+  async menu(sock, jid, msg) {
+    const pushName = msg.pushName || 'User';
+
+    const text = `
+╭─❏ 👻 *${botName || 'GHOST XMD BOT'}* ❏─⊷
+┃ 🖥️ *RYZEN 9 ENGINE v4.1* ┃    
+╰━━━━━━━━━━━━━━━━━━──⊷
+╭━━〔❏━ *sʏsᴛᴇᴍ ɪɴꜰo* ━❏〕━━⊷
+┃ 🛡️ *Owner* ➜ *DEVA-NAYAK*
+┃ 👤 *ᴜsᴇʀ* ➜  ${pushName}
+┃ 💻 *Pʟᴀᴛꜰᴏʀᴍ* ➜ Kali Linux
+┃ 🔑 *ᴘʀᴇꜰɪx* ➜ [ ${P || '.'} ]
+╰━━━━━━━━━━━━━━━━━─⊷
+╭───❏ *🌐 Gᴇɴᴇʀᴀʟ* ❏──⊷
+┃ • ${P || '.'}ᴍᴇɴᴜ  ┃ • ➢  ┃★┃
+┃ • ${P || '.'}ᴩɪɴɢ  ┃ • ➢   ┃★┃
+┃ • ${P || '.'}ᴀʟɪᴠᴇ  ┃ • ➢  ┃★┃
+┃ • ${P || '.'}ᴘᴀɪʀ   ┃ • ➢  ┃★┃
+╰━━━━━━━━━━━━━━━━━─⊷
+┃https://wa.me/916260021735
+╰━💻 *Cᴏᴅᴇᴅ ʙʏ : ᴅᴇᴠᴀ*❤️───⊷
+`;
+    trackSent(await sock.sendMessage(jid, { text }, { quoted: msg }));
   }
 };
 
-// ----------------------------------
-// MESSAGE HANDLER
-// ----------------------------------
-
-function attachMessageHandler(sock) {
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-
+function attachMessageHandler(targetSock) {
+  targetSock.ev.on('messages.upsert', ({ messages, type }) => {
+    if (type !== 'notify' && type !== 'append') return;
     const seen = [];
 
-    for (const msg of messages) {
-      try {
-        if (!msg.message) continue;
-        if (msg.key.fromMe) continue;
+    for (const m of messages) {
+      if (!m.message) continue;
+      if (m.key.id && botSentIds.has(m.key.id)) continue;
 
-        const jid = msg.key.remoteJid;
+      const jid = m.key.remoteJid;
 
-        if (!jid) continue;
+      if (jid === 'status@broadcast') {
+        if (autoStatusSeen && !m.key.fromMe) seen.push(m.key);
+        continue;
+      }
 
-        if (jid === 'status@broadcast') {
-          if (autoStatusSeen) {
-            seen.push(msg.key);
-          }
-          continue;
-        }
+      const t = extractText(m.message).trim();
+      if (!t.startsWith(P)) continue;
 
-        if (jid.endsWith('@newsletter')) continue;
+      const parts = t.slice(P.length).trim().split(/\s+/);
+      const cmdName = (parts.shift() || '').toLowerCase();
+      const handler = cmds[cmdName];
 
-        const text = extractText(msg.message).trim();
-
-        if (!text.startsWith(P)) continue;
-
-        const parts = text.slice(P.length).trim().split(/\s+/);
-
-        const command = (parts.shift() || '').toLowerCase();
-
-        const handler = cmds[command];
-
-        if (!handler) continue;
-
-        await handler(sock, jid, msg, parts);
-
-      } catch (err) {
-        console.error('Message Handler Error:', err.message);
+      if (handler) {
+        handler(targetSock, jid, m, parts).catch((e) =>
+          console.error(`Cmd [${cmdName}] error:`, e.message)
+        );
       }
     }
 
     if (seen.length) {
-      sock.readMessages(seen).catch(() => {});
+      targetSock.readMessages(seen).catch(() => {});
     }
   });
 }
 
-// ----------------------------------
-// SESSION MANAGER
-// ----------------------------------
-
-function resolvePair(manager, value) {
-  if (!manager.pendingPair) return;
-
-  const pending = manager.pendingPair;
-
-  manager.pendingPair = null;
-
-  clearTimeout(pending.timer);
-
-  pending.resolve(value);
-}
-
-function rejectPair(manager, error) {
-  if (!manager.pendingPair) return;
-
-  const pending = manager.pendingPair;
-
-  manager.pendingPair = null;
-
-  clearTimeout(pending.timer);
-
-  pending.reject(error);
-}
-
-function scheduleReconnect(manager) {
-  if (manager.stopped || manager.reconnectTimer) return;
-
-  manager.attempts++;
-
-  const delay = Math.min(
-    2000 * Math.pow(2, manager.attempts - 1),
-    30000
-  );
-
-  console.log(
-    `🔄 ${manager.key} reconnecting in ${delay / 1000}s`
-  );
-
-  manager.reconnectTimer = setTimeout(() => {
-    manager.reconnectTimer = null;
-    connectManager(manager);
-  }, delay);
-}
-
-async function connectManager(manager) {
-  if (
-    manager.stopped ||
-    manager.connecting ||
-    manager.sock
-  ) {
-    return;
+async function startPairedSession(targetNum, notifyJid = null, mainSock = null) {
+  const cleanNum = String(targetNum || '').replace(/\D/g, '');
+  if (!cleanNum || cleanNum.length < 7) {
+    throw new Error('Invalid phone number. Include country code without + (e.g. 91XXXXXXXXXX).');
   }
 
-  manager.connecting = true;
-
-  try {
-    fs.mkdirSync(manager.sessionDir, { recursive: true });
-
-    const { state, saveCreds } =
-      await useMultiFileAuthState(manager.sessionDir);
-
-    const { version } =
-      await fetchLatestBaileysVersion();
-
-    if (manager.stopped) {
-      manager.connecting = false;
-      return;
-    }
-
-    const sock = makeWASocket({
-      version,
-      logger,
-      auth: state,
-      browser: Browsers.ubuntu('Chrome'),
-
-      printQRInTerminal: false,
-      markOnlineOnConnect: false,
-      syncFullHistory: false,
-
-      shouldSyncHistoryMessage: () => false,
-
-      generateHighQualityLinkPreview: false,
-
-      getMessage: async () => undefined
-    });
-
-    manager.sock = sock;
-    manager.connecting = false;
-    manager.pairAttempts = 0;
-
-    sock.ev.on('creds.update', saveCreds);
-
-    attachMessageHandler(sock);
-
-    sock.ev.on('connection.update', async (update) => {
-      const {
-        connection,
-        lastDisconnect,
-        qr
-      } = update;
-
-      if (manager.sock !== sock || manager.stopped) return;
-
-      // Pairing code request
-      if (
-        !sock.authState.creds.registered &&
-        (qr || connection === 'connecting') &&
-        manager.pairAttempts < 3
-      ) {
-        if (!manager.codeRequested) {
-          manager.codeRequested = true;
-
-          setTimeout(async () => {
-            if (
-              manager.sock !== sock ||
-              manager.stopped ||
-              sock.authState.creds.registered
-            ) {
-              return;
-            }
-
-            try {
-              manager.pairAttempts++;
-
-              const rawCode =
-                await sock.requestPairingCode(manager.number);
-
-              const formatted =
-                rawCode.match(/.{1,4}/g)?.join('-') || rawCode;
-
-              console.log(
-                `🔐 Pairing Code for +${manager.number}: ${formatted}`
-              );
-
-              if (manager.onPairCode) {
-                manager.onPairCode(formatted);
-              }
-
-              resolvePair(manager, formatted);
-
-            } catch (err) {
-              console.error(
-                `Pairing Error +${manager.number}:`,
-                err.message
-              );
-
-              manager.codeRequested = false;
-
-              if (
-                !manager.stopped &&
-                manager.sock === sock &&
-                manager.pairAttempts < 3
-              ) {
-                setTimeout(() => {
-                  if (
-                    manager.sock === sock &&
-                    !manager.stopped
-                  ) {
-                    manager.codeRequested = false;
-                  }
-                }, 5000);
-              }
-            }
-          }, 3000);
-        }
-      }
-
-      // Connected
-      if (connection === 'open') {
-        manager.attempts = 0;
-        manager.connected = true;
-
-        resolvePair(manager, null);
-
-        console.log(`✅ ${manager.key} CONNECTED`);
-
-        if (!manager.everOpened) {
-          manager.everOpened = true;
-
-          if (manager.notifyJid && mainManager?.sock) {
-            mainManager.sock.sendMessage(
-              manager.notifyJid,
-              {
-                text:
-                  `✅ +${manager.number} successfully connected to ${BOT_NAME}!`
-              }
-            ).catch(() => {});
-          }
-        }
-
-        if (manager.isMain && !restoring) {
-          restorePairedSessions();
-        }
-      }
-
-      // Disconnected
-      if (connection === 'close') {
-        manager.connected = false;
-
-        if (manager.sock === sock) {
-          manager.sock = null;
-        }
-
-        const statusCode =
-          lastDisconnect?.error?.output?.statusCode;
-
-        if (statusCode === DisconnectReason.loggedOut) {
-          console.log(`❌ ${manager.key} logged out`);
-
-          manager.stopped = true;
-
-          clearTimeout(manager.reconnectTimer);
-
-          rejectPair(
-            manager,
-            new Error('WhatsApp logged out. Please pair again.')
-          );
-
-          sessions.delete(manager.key);
-
-          if (!manager.isMain) {
-            fs.rmSync(manager.sessionDir, {
-              recursive: true,
-              force: true
-            });
-          }
-
-          return;
-        }
-
-        console.log(
-          `⚠️ ${manager.key} disconnected:`,
-          statusCode || 'Unknown'
-        );
-
-        scheduleReconnect(manager);
-      }
-    });
-
-  } catch (err) {
-    manager.connecting = false;
-
-    console.error(
-      `Connection Error ${manager.key}:`,
-      err.message
-    );
-
-    scheduleReconnect(manager);
-  }
-}
-
-// ----------------------------------
-// CREATE SESSION
-// ----------------------------------
-
-function createManager(number, options = {}) {
-  const cleanNum = getNumber(number);
-
-  return {
-    key: options.isMain ? 'MAIN' : cleanNum,
-    number: cleanNum,
-
-    isMain: !!options.isMain,
-
-    sessionDir: options.sessionDir,
-
-    sock: null,
-
-    connected: false,
-    connecting: false,
-    stopped: false,
-
-    attempts: 0,
-    pairAttempts: 0,
-    codeRequested: false,
-
-    reconnectTimer: null,
-
-    pendingPair: null,
-
-    notifyJid: options.notifyJid || null,
-
-    onPairCode: options.onPairCode || null,
-
-    everOpened: false
-  };
-}
-
-// ----------------------------------
-// PAIRING SESSION
-// ----------------------------------
-
-function startPairingSession(targetNum, notifyJid = null) {
-  const cleanNum = getNumber(targetNum);
-
-  if (cleanNum.length < 7 || cleanNum.length > 15) {
-    return Promise.reject(
-      new Error('Invalid WhatsApp number')
-    );
-  }
-
-  const existing = sessions.get(cleanNum);
-
-  if (existing) {
-    if (existing.connected) {
-      return Promise.resolve(null);
-    }
-
-    return Promise.reject(
-      new Error('This number is already connecting. Please wait.')
-    );
+  if (pairedSocks.has(cleanNum)) {
+    const existing = pairedSocks.get(cleanNum);
+    try {
+      existing.end?.(undefined) || existing.ws?.close();
+    } catch {}
+    pairedSocks.delete(cleanNum);
   }
 
   const sessionDir = path.join(PAIR_BASE_DIR, cleanNum);
+  if (!fs.existsSync(sessionDir)) {
+    fs.mkdirSync(sessionDir, { recursive: true });
+  }
 
-  const manager = createManager(cleanNum, {
-    sessionDir,
-    notifyJid
-  });
-
-  sessions.set(cleanNum, manager);
+  const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+  const { version } = await fetchLatestBaileysVersion();
 
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (manager.pendingPair) {
-        rejectPair(
-          manager,
-          new Error('Pairing timeout. Please try again.')
-        );
-      }
-    }, 60000);
+    let settled = false;
+    let codeRequested = false;
+    let reconnectTries = 0;
+    let reconnectTimer = null;
 
-    manager.pendingPair = {
-      resolve,
-      reject,
-      timer
+    const finishResolve = (val) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
     };
 
-    connectManager(manager);
+    const finishReject = (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+
+    async function connectChild() {
+      const pSock = makeWASocket({
+        version,
+        logger,
+        auth: state,
+        browser: Browsers.ubuntu('Chrome'),
+        printQRInTerminal: false,
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        shouldSyncHistoryMessage: () => false,
+        generateHighQualityLinkPreview: false,
+        getMessage: async () => undefined
+      });
+
+      pairedSocks.set(cleanNum, pSock);
+      pSock.ev.on('creds.update', saveCreds);
+      attachMessageHandler(pSock);
+
+      pSock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+        if ((qr || connection === 'connecting') && !pSock.authState.creds.registered && !codeRequested) {
+          codeRequested = true;
+          try {
+            await new Promise((r) => setTimeout(r, 1500));
+            const rawCode = await pSock.requestPairingCode(cleanNum);
+            const formattedCode = rawCode.match(/.{1,4}/g)?.join('-') || rawCode;
+            finishResolve(formattedCode);
+          } catch (err) {
+            codeRequested = false;
+            finishReject(err);
+          }
+        }
+
+        if (connection === 'open') {
+          reconnectTries = 0;
+          finishResolve(null);
+          if (notifyJid && mainSock) {
+            trackSent(
+              await mainSock
+                .sendMessage(notifyJid, {
+                  text: `✅ *+${cleanNum}* successfully connected to *${botName || 'Bot'}*!`
+                })
+                .catch(() => null)
+            );
+          }
+        }
+
+        if (connection === 'close') {
+          const statusCode = lastDisconnect?.error?.output?.statusCode;
+          if (statusCode === DisconnectReason.loggedOut) {
+            pairedSocks.delete(cleanNum);
+            fs.rmSync(sessionDir, { recursive: true, force: true });
+            return;
+          }
+          if (pSock.authState.creds.registered) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(connectChild, Math.min(2000 * ++reconnectTries, 10000));
+          } else if (!settled) {
+            finishReject(new Error('Connection closed before pairing code was generated.'));
+          }
+        }
+      });
+    }
+
+    connectChild().catch(finishReject);
   });
 }
 
-// ----------------------------------
-// RESTORE PAIRED SESSIONS
-// ----------------------------------
+async function restorePairedSessions(mainSock) {
+  const dirs = fs
+    .readdirSync(PAIR_BASE_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name);
 
-async function restorePairedSessions() {
-  if (restoring) return;
-
-  restoring = true;
-
-  try {
-    const dirs = fs.readdirSync(PAIR_BASE_DIR, {
-      withFileTypes: true
-    }).filter(d => d.isDirectory());
-
-    for (const dir of dirs) {
-      const num = getNumber(dir.name);
-
-      if (num.length < 7 || num.length > 15) continue;
-
-      if (sessions.has(num)) continue;
-
-      const sessionDir = path.join(PAIR_BASE_DIR, dir.name);
-
-      const credsPath = path.join(sessionDir, 'creds.json');
-
-      if (!fs.existsSync(credsPath)) continue;
-
-      console.log(`♻️ Restoring +${num}`);
-
-      const manager = createManager(num, {
-        sessionDir
+  for (const num of dirs) {
+    const credsPath = path.join(PAIR_BASE_DIR, num, 'creds.json');
+    if (fs.existsSync(credsPath)) {
+      await startPairedSession(num, null, mainSock).catch((e) => {
+        console.error(`Failed to restore session +${num}:`, e.message);
       });
-
-      sessions.set(num, manager);
-
-      connectManager(manager);
-
-      await sleep(1200);
+      await new Promise((r) => setTimeout(r, 1000));
     }
-
-  } catch (err) {
-    console.error('Restore Error:', err.message);
-
-  } finally {
-    restoring = false;
   }
 }
 
-// ----------------------------------
-// WEB SERVER
-// ----------------------------------
-
 function startWebServer() {
-  if (serverStarted) return;
-
-  serverStarted = true;
-
   const app = express();
+  const port = process.env.PORT || 3000;
 
-  app.use(express.json({ limit: '10kb' }));
-
-  // Health Check
-  app.get('/healthz', (req, res) => {
-    res.status(200).json({
-      ok: true,
-      bot: BOT_NAME,
-      main: mainManager?.connected ? 'connected' : 'disconnected',
-      uptime: formatUptime(),
-      sessions: sessions.size
-    });
-  });
+  app.use(express.json());
 
   app.get('/', (req, res) => {
-    res.type('html').send(`<!DOCTYPE html>
+    res.send(`<!DOCTYPE html>
 <html lang="hi">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>${BOT_NAME} Pairing Portal</title>
-
-<style>
-* { box-sizing: border-box; }
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: #080d19;
-  color: white;
-  font-family: Arial, sans-serif;
-}
-
-.card {
-  width: 100%;
-  max-width: 420px;
-  padding: 28px;
-  background: #111c30;
-  border: 1px solid #243550;
-  border-radius: 18px;
-  box-shadow: 0 15px 40px #0008;
-}
-
-h2 {
-  text-align: center;
-  margin-top: 0;
-}
-
-p {
-  color: #aebed3;
-  line-height: 1.6;
-  font-size: 14px;
-}
-
-input {
-  width: 100%;
-  padding: 14px;
-  margin: 12px 0;
-  border: 1px solid #33445f;
-  border-radius: 9px;
-  background: #08111f;
-  color: white;
-  font-size: 16px;
-}
-
-button {
-  width: 100%;
-  padding: 14px;
-  border: none;
-  border-radius: 9px;
-  background: #22c55e;
-  color: #052e16;
-  font-weight: bold;
-  font-size: 16px;
-  cursor: pointer;
-}
-
-button:disabled {
-  opacity: .5;
-}
-
-.result {
-  display: none;
-  margin-top: 18px;
-  padding: 15px;
-  border-radius: 10px;
-  background: #08111f;
-  line-height: 1.7;
-  overflow-wrap: anywhere;
-}
-
-.code {
-  display: block;
-  color: #4ade80;
-  font-size: 27px;
-  font-weight: bold;
-  letter-spacing: 3px;
-  margin: 12px 0;
-  text-align: center;
-}
-
-.footer {
-  margin-top: 20px;
-  text-align: center;
-  color: #8295ad;
-  font-size: 12px;
-}
-</style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${botName || 'GHOST XMD BOT'} - Pairing Portal</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 16px;
+    }
+    .card {
+      background: #1e293b;
+      padding: 24px;
+      border-radius: 12px;
+      width: 100%;
+      max-width: 400px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.4);
+    }
+    h2 { margin-top: 0; font-size: 20px; }
+    p { color: #cbd5e1; font-size: 14px; }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 12px;
+      margin: 12px 0;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #fff;
+      font-size: 16px;
+    }
+    button {
+      width: 100%;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      background: #22c55e;
+      color: #052e16;
+      font-weight: bold;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .result {
+      margin-top: 16px;
+      padding: 14px;
+      border-radius: 8px;
+      background: #0f172a;
+      word-break: break-word;
+      font-size: 14px;
+    }
+    .code {
+      font-size: 24px;
+      font-weight: bold;
+      letter-spacing: 3px;
+      color: #4ade80;
+      margin: 8px 0;
+    }
+  </style>
 </head>
-
 <body>
+  <div class="card">
+    <h2>👻 ${botName || 'GHOST XMD BOT'} Pairing</h2>
+    <p>Country code के साथ WhatsApp नंबर डालें (बिना + के, जैसे 919876543210):</p>
+    <input id="phone" type="text" placeholder="91XXXXXXXXXX" />
+    <button id="btn" onclick="getCode()">Pairing Code पाएं</button>
+    <div id="result" class="result" style="display:none;"></div>
+  </div>
 
-<div class="card">
+  <script>
+    async function getCode() {
+      const phoneInput = document.getElementById('phone');
+      const btn = document.getElementById('btn');
+      const result = document.getElementById('result');
+      const phone = phoneInput.value.trim();
 
-<h2>👻 ${BOT_NAME}</h2>
+      result.style.display = 'block';
+      result.innerHTML = '⏳ Pairing code generate हो रहा है... कृपया प्रतीक्षा करें।';
+      btn.disabled = true;
 
-<p>
-Country code के साथ WhatsApp नंबर डालें।
-+ या spaces की जरूरत नहीं है।
-<br>
-Example: 919876543210
-</p>
+      try {
+        const res = await fetch('/api/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone })
+        });
+        const data = await res.json();
 
-<input
- id="phone"
- type="tel"
- maxlength="20"
- placeholder="91XXXXXXXXXX"
- autocomplete="tel"
-/>
-
-<button id="btn" onclick="getCode()">
-GET PAIRING CODE
-</button>
-
-<div id="result" class="result"></div>
-
-<div class="footer">
-POWERED BY GHOST XMD BOT
-</div>
-
-</div>
-
-<script>
-async function getCode() {
-
- const phone = document
-   .getElementById('phone')
-   .value
-   .replace(/\\D/g, '');
-
- const btn = document.getElementById('btn');
- const result = document.getElementById('result');
-
- if (phone.length < 7 || phone.length > 15) {
-   result.style.display = 'block';
-   result.textContent = '❌ सही WhatsApp नंबर डालें।';
-   return;
- }
-
- btn.disabled = true;
- result.style.display = 'block';
- result.textContent = '⏳ Pairing code generate हो रहा है...';
-
- try {
-
-   const response = await fetch('/api/pair', {
-     method: 'POST',
-     headers: {
-       'Content-Type': 'application/json'
-     },
-     body: JSON.stringify({ phone })
-   });
-
-   const data = await response.json();
-
-   if (!response.ok) {
-     result.textContent = '❌ ' + (data.error || 'Request failed');
-     return;
-   }
-
-   if (data.code) {
-
-     result.innerHTML =
-       '<div>📱 Number: +' + data.phone + '</div>' +
-       '<span class="code"></span>' +
-       '<div>WhatsApp खोलें → Linked Devices → Link with phone number → Code डालें।</div>';
-
-     result.querySelector('.code').textContent = data.code;
-
-   } else {
-
-     result.textContent =
-       '✅ +' + data.phone + ' पहले से connected है।';
-
-   }
-
- } catch (error) {
-
-   result.textContent =
-     '❌ Server Error: ' + error.message;
-
- } finally {
-
-   btn.disabled = false;
-
- }
-
-}
-</script>
-
+        if (!res.ok) {
+          result.innerHTML = '❌ ' + (data.error || 'कुछ गड़बड़ हुई।');
+        } else if (data.code) {
+          result.innerHTML =
+            '<div>📱 Number: +' + data.phone + '</div>' +
+            '<div class="code">' + data.code + '</div>' +
+            '<div>WhatsApp खोलें → <b>Linked Devices</b> → <b>Link with phone number</b> → ऊपर दिया गया code डालें।</div>';
+        } else {
+          result.innerHTML = '✅ +' + data.phone + ' पहले से connected है!';
+        }
+      } catch (err) {
+        result.innerHTML = '❌ Server से संपर्क नहीं हो पाया: ' + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+  </script>
 </body>
 </html>`);
   });
 
-  // Basic rate limiter
-  const requests = new Map();
-
   app.post('/api/pair', async (req, res) => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const now = Date.now();
-
-    let record = requests.get(ip);
-
-    if (!record || now - record.start > 60000) {
-      record = {
-        start: now,
-        count: 0
-      };
-    }
-
-    record.count++;
-    requests.set(ip, record);
-
-    if (record.count > 5) {
-      return res.status(429).json({
-        error: 'Too many requests. Please wait one minute.'
-      });
-    }
-
     try {
-      const cleanNum = getNumber(req.body?.phone);
-
-      if (cleanNum.length < 7 || cleanNum.length > 15) {
+      const cleanNum = String(req.body?.phone || '').replace(/\D/g, '');
+      if (!cleanNum || cleanNum.length < 7) {
         return res.status(400).json({
-          error: 'Invalid phone number.'
+          error: 'कृपया country code के साथ सही नंबर डालें (जैसे 91XXXXXXXXXX)।'
         });
       }
 
-      const code = await startPairingSession(cleanNum);
-
-      return res.json({
-        ok: true,
-        phone: cleanNum,
-        code
-      });
-
+      const code = await startPairedSession(cleanNum);
+      return res.json({ ok: true, phone: cleanNum, code });
     } catch (err) {
-      console.error('Web Pair Error:', err.message);
-
-      return res.status(500).json({
-        error: err.message
-      });
+      return res.status(500).json({ error: err.message });
     }
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🌐 Web Server running on port ${PORT}`);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`🌐 Pairing web server running on port ${port}`);
   });
 }
 
-// ----------------------------------
-// MAIN BOT
-// ----------------------------------
-
 async function start() {
-  if (!NUM || NUM.length < 7 || NUM.length > 15) {
-    throw new Error('Invalid number in config.js');
-  }
-
   startWebServer();
 
-  mainManager = createManager(NUM, {
-    isMain: true,
-    sessionDir: MAIN_SESSION_DIR,
+  if (!NUM || NUM.length < 7) {
+    console.error('❌ Invalid "number" in ./config.js');
+    return;
+  }
 
-    onPairCode(code) {
-      console.log(`
+  const { state, saveCreds } = await useMultiFileAuthState('./Deva-session');
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    logger,
+    auth: state,
+    browser: Browsers.ubuntu('Chrome'),
+    printQRInTerminal: false,
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    shouldSyncHistoryMessage: () => false,
+    generateHighQualityLinkPreview: false,
+    getMessage: async () => undefined
+  });
+
+  let asked = false;
+  let restoredOnce = false;
+
+  sock.ev.on('creds.update', saveCreds);
+  attachMessageHandler(sock);
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr && !sock.authState.creds.registered && !asked) {
+      asked = true;
+      try {
+        const code = (await sock.requestPairingCode(NUM))
+          .match(/.{1,4}/g)
+          .join('-');
+
+        console.log(`
 ╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
-       🔐 MAIN PAIRING CODE
+       🔐 PAIRING CODE
 ╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯
 
-NUMBER : +${NUM}
-CODE   : ${code}
+   CODE   : ${code}
+   NUMBER : +${NUM}
 
-WhatsApp > Linked Devices
-> Link with phone number
+Linked Devices > Link with phone number
+Enter the latest pairing code.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `);
+      } catch (e) {
+        asked = false;
+        console.error('Pairing error:', e.message);
+      }
+    }
+
+    if (connection === 'open') {
+      tries = 0;
+
+      console.log(`
+╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
+        BOT CONNECTED ✅
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯
+
+   🤖 Name : ${botName}
+   📶 Status : Online
+   📱NUMBER : +${NUM}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+`);
+
+      if (!restoredOnce) {
+        restoredOnce = true;
+        restorePairedSessions(sock);
+      }
+    }
+
+    if (connection === 'close') {
+      if (lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut) {
+        return console.log('❌ Logged out. Delete "Deva-session" folder and restart.');
+      }
+      setTimeout(start, Math.min(2000 * ++tries, 10000));
     }
   });
-
-  sessions.set('MAIN', mainManager);
-
-  connectManager(mainManager);
 }
 
-// ----------------------------------
-// SHUTDOWN
-// ----------------------------------
-
-async function shutdown() {
-  console.log('🛑 Shutting down...');
-
-  for (const manager of sessions.values()) {
-    manager.stopped = true;
-
-    clearTimeout(manager.reconnectTimer);
-
-    try {
-      manager.sock?.end(undefined);
-    } catch {}
-  }
-
-  process.exit(0);
-}
-
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
-
-process.on('unhandledRejection', err => {
-  console.error('Unhandled Rejection:', err);
-});
-
-process.on('uncaughtException', err => {
-  console.error('Uncaught Exception:', err);
-});
-
-start().catch(err => {
-  console.error('Startup Error:', err);
-});
+start();
