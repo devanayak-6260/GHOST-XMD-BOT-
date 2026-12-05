@@ -21,8 +21,17 @@ if (!fs.existsSync(PAIR_BASE_DIR)) {
 }
 
 const pairedSocks = new Map();
+const botSentIds = new Set();
 const logger = pino({ level: 'silent' });
 let tries = 0;
+
+function trackSent(sent) {
+  if (sent?.key?.id) {
+    botSentIds.add(sent.key.id);
+    setTimeout(() => botSentIds.delete(sent.key.id), 30000);
+  }
+  return sent;
+}
 
 function extractText(message) {
   if (!message) return '';
@@ -44,102 +53,156 @@ function extractText(message) {
 const cmds = {
   async ping(sock, jid, msg) {
     const started = Date.now();
-    const sent = await sock.sendMessage(
-      jid,
-      { text: '🏓 _Checking..._' },
-      { quoted: msg }
+
+    const sent = trackSent(
+      await sock.sendMessage(
+        jid,
+        { text: '🏓 _Checking..._' },
+        { quoted: msg }
+      )
     );
+
     const ms = Date.now() - started;
-    await sock.sendMessage(jid, {
-      text: `🏓 Pong!\n⏱️ *_${botName || 'GHOST XMD BOT'} Speed: ${ms} ms_*`,
-      edit: sent.key
-    });
+
+    const text = `🏓 Pong!
+⏱️ *_${botName || 'GHOST XMD BOT'} Sᴘᴇᴇᴅ: ${ms} Mꜱ_*`;
+
+    trackSent(
+      await sock.sendMessage(jid, {
+        text,
+        edit: sent.key
+      })
+    );
   },
 
   async alive(sock, jid, msg) {
-    const totalSeconds = Math.floor((Date.now() - global.botStartTime) / 1000);
+    const totalSeconds = Math.floor(
+      (Date.now() - global.botStartTime) / 1000
+    );
+
     const days = Math.floor(totalSeconds / 86400);
     const hours = Math.floor((totalSeconds % 86400) / 3600);
     const minutes = Math.floor((totalSeconds % 3600) / 60);
     const seconds = totalSeconds % 60;
 
     const uptime = [
-      days ? `${days} day${days !== 1 ? 's' : ''}` : '',
-      hours ? `${hours} hour${hours !== 1 ? 's' : ''}` : '',
-      minutes ? `${minutes} minute${minutes !== 1 ? 's' : ''}` : '',
-      `${seconds} second${seconds !== 1 ? 's' : ''}`
-    ]
-      .filter(Boolean)
-      .join(' ');
+      days ? `${days} day${days !== 1 ? "s" : ""}` : "",
+      hours ? `${hours} hour${hours !== 1 ? "s" : ""}` : "",
+      minutes ? `${minutes} minute${minutes !== 1 ? "s" : ""}` : "",
+      `${seconds} seconds`
+    ].filter(Boolean).join(" ");
 
-    await sock.sendMessage(
-      jid,
-      { text: `I'm here and ready 🚀\nUptime : ${uptime}` },
-      { quoted: msg }
+    trackSent(
+      await sock.sendMessage(
+        jid,
+        { text: `I'm here and ready 🚀\nUptime : ${uptime}` },
+        { quoted: msg }
+      )
     );
   },
 
   async pair(sock, jid, msg, args) {
-    const targetNum = args.join(' ').trim().replace(/\D/g, '');
+    const rawInput = args.join(' ').trim();
+    const targetNum = rawInput.replace(/\D/g, '');
+
     if (!targetNum || targetNum.length < 7) {
-      return sock.sendMessage(
-        jid,
-        {
-          text: `⚠️ कृपया *country code* के साथ नंबर भेजें।\nउदाहरण: *${P}pair 91XXXXXXXXXX*`
-        },
-        { quoted: msg }
+      return trackSent(
+        await sock.sendMessage(
+          jid,
+          {
+            text: `╭━━〔 ⚠️ *PAIRING ALERT* 〕━━╮
+┃ कृपया *ᴄᴏᴜɴᴛʀʏ ᴄᴏᴅᴇ* के साथ
+┃ नंबर भेजें।
+┣━━━━━━━━━━━━━━━━━━━━┫
+┃ 📌 *उदाहरण:*
+┃ • *${P}pair 91XXXXXXXXXX*
+╰──────────────────╯`
+          },
+          { quoted: msg }
+        )
       );
     }
 
-    const waitMsg = await sock.sendMessage(
-      jid,
-      { text: `🔐 *+${targetNum}* के लिए pairing code generate हो रहा है...` },
-      { quoted: msg }
+    const waitMsg = trackSent(
+      await sock.sendMessage(
+        jid,
+        {
+          text: `🔐 *+${targetNum}* 𝙠𝙚 𝙡𝙞𝙮𝙚 𝙥𝙖𝙞𝙧𝙞𝙣𝙜 𝙘𝙤𝙙𝙚 𝙜𝙚𝙣𝙚𝙧𝙖𝙩𝙚 𝙝𝙤 𝙧𝙖𝙝𝙖 𝙝𝙖𝙞...`
+        },
+        { quoted: msg }
+      )
     );
 
     try {
       const code = await startPairedSession(targetNum, jid, sock);
-      const replyText = code
-        ? `🔐 *PAIRING CODE*\n📱 Number : +${targetNum}\n🔑 Code : *${code}*\n\nWhatsApp > Linked Devices > Link with phone number में यह code डालें।`
-        : `✅ *+${targetNum}* पहले से linked और connected है!`;
 
-      await sock.sendMessage(jid, { text: replyText, edit: waitMsg.key });
+      const replyText = code
+        ? `╭━━〔 🔐 *PAIRING CODE* 〕━━╮
+┃ 📱 *Number* : +${targetNum}
+┃ 🔑 *Code*   : *${code}*
+┣━━━━━━━━━━━━━━━━━━━━┫
+┃ ⚡ *How to Link:*
+┃ • WhatsApp > *Linked Devices*
+┃ • Tap *Link with phone number*
+┃ • Enter *${code}*
+╰────────────────────╯`
+        : `✅ *+${targetNum}* pehle se linked hai aur abhi connected hai!`;
+
+      trackSent(
+        await sock.sendMessage(jid, {
+          text: replyText,
+          edit: waitMsg.key
+        })
+      );
     } catch (err) {
-      await sock.sendMessage(jid, {
-        text: `❌ Pairing code generate नहीं हो पाया: ${err.message}`,
-        edit: waitMsg.key
-      });
+      trackSent(
+        await sock.sendMessage(jid, {
+          text: `❌ Pairing code generate nahi ho paya: ${err.message}`,
+          edit: waitMsg.key
+        })
+      );
     }
   },
 
   async menu(sock, jid, msg) {
     const pushName = msg.pushName || 'User';
+
     const text = `
 ╭─❏ 👻 *${botName || 'GHOST XMD BOT'}* ❏─⊷
-┃ 👤 *User* ➜ ${pushName}
-┃ 💻 *Platform* ➜ ${process.platform}
-┃ 🔑 *Prefix* ➜ [ ${P} ]
+┃ 🖥️ *RYZEN 9 ENGINE v4.1* ┃    
+╰━━━━━━━━━━━━━━━━━━──⊷
+╭━━〔❏━ *sʏsᴛᴇᴍ ɪɴꜰo* ━❏〕━━⊷
+┃ 🛡️ *Owner* ➜ *DEVA-NAYAK*
+┃ 👤 *ᴜsᴇʀ* ➜  ${pushName}
+┃ 💻 *Pʟᴀᴛꜰᴏʀᴍ* ➜ Kali Linux
+┃ 🔑 *ᴘʀᴇꜰɪx* ➜ [ ${P || '.'} ]
 ╰━━━━━━━━━━━━━━━━━─⊷
-• ${P}menu
-• ${P}ping
-• ${P}alive
-• ${P}pair <number>
+╭───❏ *🌐 Gᴇɴᴇʀᴀʟ* ❏──⊷
+┃ • ${P || '.'}ᴍᴇɴᴜ  ┃ • ➢  ┃★┃
+┃ • ${P || '.'}ᴩɪɴɢ  ┃ • ➢   ┃★┃
+┃ • ${P || '.'}ᴀʟɪᴠᴇ  ┃ • ➢  ┃★┃
+┃ • ${P || '.'}ᴘᴀɪʀ   ┃ • ➢  ┃★┃
+╰━━━━━━━━━━━━━━━━━─⊷
+┃https://wa.me/916260021735
+╰━💻 *Cᴏᴅᴇᴅ ʙʏ : ᴅᴇᴠᴀ*❤️───⊷
 `;
-    await sock.sendMessage(jid, { text }, { quoted: msg });
+    trackSent(await sock.sendMessage(jid, { text }, { quoted: msg }));
   }
 };
 
 function attachMessageHandler(targetSock) {
   targetSock.ev.on('messages.upsert', ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (type !== 'notify' && type !== 'append') return;
     const seen = [];
 
     for (const m of messages) {
-      if (!m.message || m.key.fromMe) continue;
+      if (!m.message) continue;
+      if (m.key.id && botSentIds.has(m.key.id)) continue;
+
       const jid = m.key.remoteJid;
 
       if (jid === 'status@broadcast') {
-        if (autoStatusSeen) seen.push(m.key);
+        if (autoStatusSeen && !m.key.fromMe) seen.push(m.key);
         continue;
       }
 
@@ -241,11 +304,13 @@ async function startPairedSession(targetNum, notifyJid = null, mainSock = null) 
           reconnectTries = 0;
           finishResolve(null);
           if (notifyJid && mainSock) {
-            await mainSock
-              .sendMessage(notifyJid, {
-                text: `✅ *+${cleanNum}* सफलतापूर्वक *${botName || 'Bot'}* से connect हो गया है!`
-              })
-              .catch(() => {});
+            trackSent(
+              await mainSock
+                .sendMessage(notifyJid, {
+                  text: `✅ *+${cleanNum}* successfully connected to *${botName || 'Bot'}*!`
+                })
+                .catch(() => null)
+            );
           }
         }
 
@@ -474,8 +539,13 @@ async function start() {
 ╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
        🔐 PAIRING CODE
 ╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯
+
    CODE   : ${code}
    NUMBER : +${NUM}
+
+Linked Devices > Link with phone number
+Enter the latest pairing code.
+
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `);
       } catch (e) {
@@ -486,7 +556,18 @@ async function start() {
 
     if (connection === 'open') {
       tries = 0;
-      console.log(`✅ Bot Connected: ${botName} (+${NUM})`);
+
+      console.log(`
+╭━━━━━━━━━━━━━━━━━━━━━━━━━━╮
+        BOT CONNECTED ✅
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯
+
+   🤖 Name : ${botName}
+   📶 Status : Online
+   📱NUMBER : +${NUM}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+`);
 
       if (!restoredOnce) {
         restoredOnce = true;
